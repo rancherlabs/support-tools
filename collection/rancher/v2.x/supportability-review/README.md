@@ -23,7 +23,6 @@ Please verify your environment type and requirements:
 ### 🔒 Airgapped Environment Requirements
 You will need to mirror these container images to your private registry:
 - Supportability Review Image: `rancher/supportability-review:latest`
-- Sonobuoy Image: `rancher/mirrored-sonobuoy-sonobuoy:latest`
 
 ## Security Policy Check
 If your clusters use any of these security tools, review the required configurations:
@@ -81,14 +80,8 @@ chmod +x collect.sh
 # Mirror required images
 $ export PRIVATE_REGISTRY="registry.example.com:5000"
 $ docker pull rancher/supportability-review:latest
-$ docker pull rancher/mirrored-sonobuoy-sonobuoy:latest
-$ docker pull rancher/security-scan:v0.6.1
 $ docker tag rancher/supportability-review:latest $PRIVATE_REGISTRY/rancher/supportability-review:latest
-$ docker tag rancher/mirrored-sonobuoy-sonobuoy:latest $PRIVATE_REGISTRY/rancher/mirrored-sonobuoy-sonobuoy:latest
-$ docker tag rancher/security-scan:v0.6.1 $PRIVATE_REGISTRY/rancher/security-scan:v0.6.1
 $ docker push $PRIVATE_REGISTRY/rancher/supportability-review:latest
-$ docker push $PRIVATE_REGISTRY/rancher/mirrored-sonobuoy-sonobuoy:latest
-$ docker push $PRIVATE_REGISTRY/rancher/security-scan:v0.6.1
 ```
 
 ### 2. Configuration Setup

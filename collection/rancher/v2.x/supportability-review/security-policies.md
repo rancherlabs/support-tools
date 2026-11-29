@@ -128,9 +128,6 @@ spec:
   - mirrors:
     - registry.example.com/supportability-review
     source: rancher/supportability-review
-  - mirrors:
-    - registry.example.com/sonobuoy
-    source: rancher/mirrored-sonobuoy-sonobuoy
 ```
 
 ## OPA Exempting Namespaces

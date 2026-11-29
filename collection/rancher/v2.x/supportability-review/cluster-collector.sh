@@ -124,11 +124,7 @@ collect_common_cluster_info() {
   fi
   kubectl get storageclasses.storage.k8s.io -A -o json > storageclasses.storage.k8s.io.json
   kubectl get persistentvolumeclaims -A -o json > persistentvolumeclaims.json
-  kubectl get apps.catalog.cattle.io -n cattle-logging-system -o json > cattle-logging-system-apps.json
-  kubectl get apps.catalog.cattle.io -n istio-system -o json > istio-system-apps.json
-  if [ ! -s istio-system-apps.json ]; then
-    rm istio-system-apps.json
-  fi
+  kubectl get apps.catalog.cattle.io -A -o json > apps.catalog.cattle.io.json
 
   # Collect API version info
   mkdir -p "${OUTPUT_DIR}/api_version"
@@ -249,7 +245,6 @@ collect_upstream_cluster_info() {
   fi
   kubectl get configmap -n kube-system cattle-controllers -o json > cattle-controllers-configmap.json
   kubectl get bundles.fleet.cattle.io -n fleet-local  -o json > fleet-local-bundle.json
-  kubectl get apps.catalog.cattle.io -n cattle-resources-system -o json > cattle-resources-system-apps.json
   kubectl get backup.resources.cattle.io -o json > backup.json
 
   rancher_version=$(kubectl get settings.management.cattle.io server-version -o json | jq -cr '.value | sub("^v"; "")')

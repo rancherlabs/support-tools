@@ -192,14 +192,14 @@ collect_rke2_node_info() {
 
   #Get RKE2 Configuration file(s), redacting secrets
   if [ -f "${HOST_FS_PREFIX}/etc/rancher/rke2/config.yaml" ]; then
-    sed -E 's/("|\x27)?(agent-token|token|etcd-s3-access-key|etcd-s3-secret-key|datastore-endpoint)("|\x27)?:\s*("|\x27)?.*("|\x27)?/\1\2\3: <REDACTED>/' "${HOST_FS_PREFIX}/etc/rancher/rke2/config.yaml" > "${OUTPUT_DIR}/rke2/config.yaml"
+    redact_yaml.py "${HOST_FS_PREFIX}/etc/rancher/rke2/config.yaml" "${OUTPUT_DIR}/rke2/config.yaml"
   else
     touch "${OUTPUT_DIR}/rke2/config.yaml"
   fi
   if [ -d "${HOST_FS_PREFIX}/etc/rancher/rke2/config.yaml.d" ]; then
     mkdir -p "${OUTPUT_DIR}/rke2/config.yaml.d"
     for yaml in "${HOST_FS_PREFIX}"/etc/rancher/rke2/config.yaml.d/*.yaml; do
-      sed -E 's/("|\x27)?(agent-token|token|etcd-s3-access-key|etcd-s3-secret-key|datastore-endpoint)("|\x27)?:\s*("|\x27)?.*("|\x27)?/\1\2\3: <REDACTED>/' "${yaml}" > "${OUTPUT_DIR}/rke2/config.yaml.d/$(basename "${yaml}")"
+      redact_yaml.py "${yaml}" "${OUTPUT_DIR}/rke2/config.yaml.d/$(basename "${yaml}")"
     done
   fi
   sherlock-rke2-data-dir
@@ -211,14 +211,14 @@ collect_k3s_node_info() {
 
   #Get k3s Configuration file(s), redacting secrets
   if [ -f "${HOST_FS_PREFIX}/etc/rancher/k3s/config.yaml" ]; then
-    sed -E 's/("|\x27)?(agent-token|token|etcd-s3-access-key|etcd-s3-secret-key|datastore-endpoint)("|\x27)?:\s*("|\x27)?.*("|\x27)?/\1\2\3: <REDACTED>/' "${HOST_FS_PREFIX}/etc/rancher/k3s/config.yaml" > "${OUTPUT_DIR}/k3s/config.yaml"
+    redact_yaml.py "${HOST_FS_PREFIX}/etc/rancher/k3s/config.yaml" "${OUTPUT_DIR}/k3s/config.yaml"
   else
     touch "${OUTPUT_DIR}/k3s/config.yaml"
   fi
   if [ -d "${HOST_FS_PREFIX}/etc/rancher/k3s/config.yaml.d" ]; then
     mkdir -p "${OUTPUT_DIR}/k3s/config.yaml.d"
     for yaml in "${HOST_FS_PREFIX}"/etc/rancher/k3s/config.yaml.d/*.yaml; do
-      sed -E 's/("|\x27)?(agent-token|token|etcd-s3-access-key|etcd-s3-secret-key|datastore-endpoint)("|\x27)?:\s*("|\x27)?.*("|\x27)?/\1\2\3: <REDACTED>/' "${yaml}" > "${OUTPUT_DIR}/k3s/config.yaml.d/$(basename "${yaml}")"
+      redact_yaml.py "${yaml}" "${OUTPUT_DIR}/k3s/config.yaml.d/$(basename "${yaml}")"
     done
   fi
   collect_k3s_certs
