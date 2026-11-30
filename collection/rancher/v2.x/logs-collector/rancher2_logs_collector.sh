@@ -206,10 +206,14 @@ rke2-setup() {
         then
           CUSTOM_DATA_DIR=$(awk '$1 ~ /data-dir:/ {print $2}' /etc/rancher/rke2/config.yaml)
       fi
-      if [ -f /etc/rancher/rke2/config.d/50-rancher.yaml ]
-        then
-          CUSTOM_DATA_DIR=$(awk '$1 ~ /data-dir:/ {print $2}' /etc/rancher/rke2/config.d/50-rancher.yaml)
-      fi
+      # Rancher writes config.yaml.d/50-rancher.yaml, as JSON ("data-dir": "...")
+      for f in /etc/rancher/rke2/config.yaml.d/*.yaml; do
+        if [ -f "${f}" ]
+          then
+            DD=$(sed -nE 's/^[[:space:]]*"?data-dir"?[[:space:]]*:[[:space:]]*"?([^",[:space:]]+).*/\1/p' "${f}" | tail -1)
+            [ -n "${DD}" ] && CUSTOM_DATA_DIR="${DD}"
+        fi
+      done
       if [[ -n "${CUSTOM_DATA_DIR}" ]]
         then
           RKE2_DATA_DIR="${CUSTOM_DATA_DIR}"
@@ -333,6 +337,33 @@ system-sles() {
   if command -v apparmor_status >/dev/null 2>&1; then
     apparmor_status > "${TMPDIR}/systeminfo/sles-apparmorstatus" 2>&1
   fi
+  # SLES 16 and SL Micro 6 use SELinux enforcing by default
+  if command -v getenforce >/dev/null 2>&1; then
+    getenforce > "${TMPDIR}/systeminfo/sles-getenforce" 2>&1
+  elif [ -r /sys/fs/selinux/enforce ]; then
+    echo "enforce=$(cat /sys/fs/selinux/enforce)" > "${TMPDIR}/systeminfo/sles-getenforce" 2>&1
+  fi
+  if command -v sestatus >/dev/null 2>&1; then
+    sestatus -v -b > "${TMPDIR}/systeminfo/sles-sestatus" 2>&1
+  fi
+  ps -eZ 2>/dev/null | grep -E ' (rke2|k3s|k3s-server|k3s-agent|containerd|kubelet)$' > "${TMPDIR}/systeminfo/sles-selinux-contexts" 2>&1
+  # SUSE lifecycle: registration, pending patches, reboot flag, snapshots, live patching
+  if command -v SUSEConnect >/dev/null 2>&1; then
+    # the status output includes the registration code: redact it
+    timeout 30 SUSEConnect --status-text 2>&1 | sed -E 's/^([[:space:]]*Regcode:).*/\1 *REDACTED*/I' > "${TMPDIR}/systeminfo/sles-suseconnect"
+  fi
+  if command -v zypper >/dev/null 2>&1; then
+    timeout 60 zypper --non-interactive --no-refresh lp > "${TMPDIR}/systeminfo/sles-zypper-lp" 2>&1
+    timeout 30 zypper needs-rebooting > "${TMPDIR}/systeminfo/sles-needs-rebooting" 2>&1
+    echo "rc=$? (102 = reboot needed)" >> "${TMPDIR}/systeminfo/sles-needs-rebooting"
+  fi
+  if command -v snapper >/dev/null 2>&1; then
+    timeout 30 snapper --no-dbus list > "${TMPDIR}/systeminfo/sles-snapper" 2>&1
+  fi
+  if command -v klp >/dev/null 2>&1; then
+    timeout 30 klp -v patches > "${TMPDIR}/systeminfo/sles-klp" 2>&1
+  fi
+  grep -E '^(VARIANT_ID|VERSION_ID)=' /etc/os-release > "${TMPDIR}/systeminfo/sles-variant" 2>&1
 
 }
 
