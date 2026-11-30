@@ -125,9 +125,20 @@ collect_common_cluster_info() {
   kubectl get storageclasses.storage.k8s.io -A -o json > storageclasses.storage.k8s.io.json
   kubectl get persistentvolumeclaims -A -o json > persistentvolumeclaims.json
   kubectl get apps.catalog.cattle.io -n cattle-logging-system -o json > cattle-logging-system-apps.json
+  if [ ! -s cattle-logging-system-apps.json ]; then
+    rm cattle-logging-system-apps.json
+  fi
+  kubectl get apps.catalog.cattle.io -n cattle-resources-system -o json > cattle-resources-system-apps.json
+  if [ ! -s cattle-resources-system-apps.json ]; then
+    rm cattle-resources-system-apps.json
+  fi
   kubectl get apps.catalog.cattle.io -n istio-system -o json > istio-system-apps.json
   if [ ! -s istio-system-apps.json ]; then
     rm istio-system-apps.json
+  fi
+  kubectl get apps.catalog.cattle.io -A -o json | jq '{"items": [.items[] | {"metadata": {"name": .metadata.name}, "spec": {"chart": {"metadata": {"version": (.spec.chart.metadata.version // "")}}}}]}' > apps-chart-versions.json
+  if [ ! -s apps-chart-versions.json ]; then
+    rm apps-chart-versions.json
   fi
 
   # Collect API version info
@@ -249,7 +260,6 @@ collect_upstream_cluster_info() {
   fi
   kubectl get configmap -n kube-system cattle-controllers -o json > cattle-controllers-configmap.json
   kubectl get bundles.fleet.cattle.io -n fleet-local  -o json > fleet-local-bundle.json
-  kubectl get apps.catalog.cattle.io -n cattle-resources-system -o json > cattle-resources-system-apps.json
   kubectl get backup.resources.cattle.io -o json > backup.json
 
   rancher_version=$(kubectl get settings.management.cattle.io server-version -o json | jq -cr '.value | sub("^v"; "")')
