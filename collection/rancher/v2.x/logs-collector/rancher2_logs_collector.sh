@@ -181,6 +181,16 @@ sherlock() {
 
 }
 
+# Extract a top-level scalar from an RKE2 config file. RKE2 reads flat YAML,
+# and Rancher writes drop-ins as pretty-printed JSON (a YAML subset), so one
+# line-oriented parser covers both. Only simple `key: value` / `"key": "value",`
+# lines are understood; flow maps, anchors and block scalars are out of scope.
+config_value() {
+  local key="${1}" file="${2}"
+  [ -f "${file}" ] || return 0
+  sed -nE "s/^[[:space:]]*[\"']?${key}[\"']?[[:space:]]*:[[:space:]]*[\"']?([^\"',[:space:]]+).*/\\1/p" "${file}" | tail -1
+}
+
 rke2-setup() {
 
   if command -v rke2 >/dev/null 2>&1
@@ -202,14 +212,15 @@ rke2-setup() {
 
   if [ -z "${RKE2_DATA_DIR}" ]
     then
-      if [ -f /etc/rancher/rke2/config.yaml ]
-        then
-          CUSTOM_DATA_DIR=$(awk '$1 ~ /data-dir:/ {print $2}' /etc/rancher/rke2/config.yaml)
-      fi
-      if [ -f /etc/rancher/rke2/config.d/50-rancher.yaml ]
-        then
-          CUSTOM_DATA_DIR=$(awk '$1 ~ /data-dir:/ {print $2}' /etc/rancher/rke2/config.d/50-rancher.yaml)
-      fi
+      local LC_ALL=C f DD
+      CUSTOM_DATA_DIR=$(config_value data-dir /etc/rancher/rke2/config.yaml)
+      # Rancher writes config.yaml.d/50-rancher.yaml as JSON ("data-dir": "...");
+      # drop-ins apply in lexical order and the last value wins.
+      for f in /etc/rancher/rke2/config.yaml.d/*.yaml; do
+        [ -f "${f}" ] || continue
+        DD=$(config_value data-dir "${f}")
+        [ -n "${DD}" ] && CUSTOM_DATA_DIR="${DD}"
+      done
       if [[ -n "${CUSTOM_DATA_DIR}" ]]
         then
           RKE2_DATA_DIR="${CUSTOM_DATA_DIR}"
@@ -325,7 +336,17 @@ system-rhel() {
 
 }
 
+# Redact credentials embedded in repository or service URIs before writing them out.
+redact_uri_credentials() {
+  sed -E \
+    -e 's#(://)[^/@[:space:]]+@#\1*REDACTED*@#g' \
+    -e 's#([?&;](password|passwd|pwd|token|apikey|api_key|access_key|secret|auth|regcode|user|username|credentials)=)[^&;[:space:]]*#\1*REDACTED*#Ig'
+}
+
 system-sles() {
+
+  # Keep the collected SUSE output in English regardless of the host locale.
+  local -x LC_ALL=C
 
   if command -v rpm >/dev/null 2>&1; then
     rpm -qa > "${TMPDIR}/systeminfo/packages-rpm" 2>&1
@@ -333,6 +354,36 @@ system-sles() {
   if command -v apparmor_status >/dev/null 2>&1; then
     apparmor_status > "${TMPDIR}/systeminfo/sles-apparmorstatus" 2>&1
   fi
+  # SLES 16 and SL Micro 6 use SELinux enforcing by default
+  if command -v getenforce >/dev/null 2>&1; then
+    getenforce > "${TMPDIR}/systeminfo/sles-getenforce" 2>&1
+  elif [ -r /sys/fs/selinux/enforce ]; then
+    echo "enforce=$(cat /sys/fs/selinux/enforce)" > "${TMPDIR}/systeminfo/sles-getenforce" 2>&1
+  fi
+  if command -v sestatus >/dev/null 2>&1; then
+    sestatus -v -b > "${TMPDIR}/systeminfo/sles-sestatus" 2>&1
+  fi
+  ps -eZ 2>/dev/null | awk '$NF ~ /^(rke2|k3s|k3s-server|k3s-agent|containerd|kubelet)$/' > "${TMPDIR}/systeminfo/sles-selinux-contexts" 2>&1
+  # SUSE lifecycle: registration, pending patches, reboot flag, snapshots, live patching
+  if command -v SUSEConnect >/dev/null 2>&1; then
+    # the status output includes the registration code and subscription name: redact both
+    timeout 30 SUSEConnect --status-text 2>&1 | sed -E 's/^([[:space:]]*(Regcode|Name):).*/\1 *REDACTED*/I' > "${TMPDIR}/systeminfo/sles-suseconnect"
+  fi
+  if command -v zypper >/dev/null 2>&1; then
+    timeout 60 zypper --non-interactive --no-refresh lp > "${TMPDIR}/systeminfo/sles-zypper-lp" 2>&1
+    # list configured repos and services, stripping credentials embedded in URIs or query strings
+    timeout 30 zypper --non-interactive --no-refresh lr -d 2>&1 | redact_uri_credentials > "${TMPDIR}/systeminfo/sles-zypper-repos"
+    timeout 30 zypper --non-interactive --no-refresh ls -d 2>&1 | redact_uri_credentials > "${TMPDIR}/systeminfo/sles-zypper-services"
+    timeout 30 zypper needs-rebooting > "${TMPDIR}/systeminfo/sles-needs-rebooting" 2>&1
+    echo "rc=$? (102 = reboot needed)" >> "${TMPDIR}/systeminfo/sles-needs-rebooting"
+  fi
+  if command -v snapper >/dev/null 2>&1; then
+    timeout 30 snapper --no-dbus list > "${TMPDIR}/systeminfo/sles-snapper" 2>&1
+  fi
+  if command -v klp >/dev/null 2>&1; then
+    timeout 30 klp -v patches > "${TMPDIR}/systeminfo/sles-klp" 2>&1
+  fi
+  grep -E '^(VARIANT_ID|VERSION_ID)=' /etc/os-release > "${TMPDIR}/systeminfo/sles-variant" 2>&1
 
 }
 
