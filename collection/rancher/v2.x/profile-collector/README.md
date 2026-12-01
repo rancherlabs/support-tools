@@ -23,6 +23,7 @@ The script needs to be downloaded and run with a kubeconfig file for the Rancher
     ```bash
     curl -OLs https://raw.githubusercontent.com/rancherlabs/support-tools/master/collection/rancher/v2.x/profile-collector/continuous_profiling.sh
     ```
+  `-o` needs `python3`. The obfuscator is included in the script, so there is no second file to download.
  
 - Run the script:
   ```bash
@@ -44,8 +45,24 @@ Rancher 2.x profile-collector
   -s    Sleep time between loops in seconds
   -t    Time of CPU profile collections
   -l    Log level of the Rancher pods: debug or trace
+  -o    Obfuscate identifiers and redact credentials before packaging.
+        Requires python3. The obfuscator is included in this script.
+        Writes profile-obfuscation-map.json in the current directory.
+        Do not upload that file.
   -h    This help
 ```
+
+## Obfuscation
+
+`-o` rewrites each capture before it is packed. The same cluster object keeps the same token for the whole run, so samples can still be lined up. `python3` is required. The obfuscator is embedded in `continuous_profiling.sh`.
+
+The pass replaces IPv4 and IPv6 addresses, node names (including short names such as `ip-10-1-2-3`), namespace, pod, service, and secret names, Rancher cluster, project, and user IDs, user names and groups found in audit records, and other DNS names. Bearer tokens, JWTs, private keys, and values next to `password`, `secret`, or `token` are redacted to `***`. Those credential values are not stored in the mapping file.
+
+pprof files are decoded and their string tables are rewritten, then compressed again. `go tool pprof` can still open them. Go function names (`runtime.gopark`, `bytes.growSlice`) and import paths stay, including when a Service or namespace is also named `rancher`. Dotted names are only treated as DNS names when the last label is a real suffix such as `com`, `io`, or `local`.
+
+`profile-obfuscation-map.json` is written in the current directory, mode `0600`. It is the only way to reverse a token. Do not upload it with the tarball. Set `OBFUSCATE_MAP` to store it somewhere else.
+
+A trace line that prints a password as an ordinary word, with no `password=` or `token=` beside it, is not detected. Namespace and pod names in the bundle are tokens, so support sees `ns-…` and `pod-…` unless you also share the mapping file.
 
 ## Examples
 - The default collection is equivalent of:
@@ -59,3 +76,6 @@ Rancher 2.x profile-collector
 
 - Collecting fleet-agent profile profile (cpu) over a minute
   ```bash continuous_profiling -a fleet-agent -t 60```
+
+- Collecting Rancher profiles with `-o`
+  ```bash continuous_profiling -o```
