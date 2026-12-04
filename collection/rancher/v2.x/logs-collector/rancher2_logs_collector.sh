@@ -1556,13 +1556,22 @@ timeout_cmd() {
 
 archive() {
 
-  DIR_NAME=$(dirname "$TMPDIR_BASE")
-  if tar -czf "${DIR_NAME}/${LOGNAME}.tar.gz" -C "$TMPDIR_BASE" .
+  local archive_path staging_dir staged_archive
+  DIR_NAME=$(dirname -- "$TMPDIR_BASE")
+  archive_path="${DIR_NAME}/${LOGNAME}.tar.gz"
+  staging_dir=$(mktemp -d -- "${archive_path}.partial.XXXXXXXX") || return 1
+  staged_archive="${staging_dir}/${LOGNAME}.tar.gz"
+
+  if tar -czf "$staged_archive" -C "$TMPDIR_BASE" . && mv -T -- "$staged_archive" "$archive_path"
     then
-      techo "Created ${DIR_NAME}/${LOGNAME}.tar.gz"
-    else
-      techo "Creating the tar archive did not complete successfully"
+      rmdir -- "$staging_dir"
+      techo "Created ${archive_path}"
+      return 0
   fi
+
+  rm -f -- "$staged_archive"
+  rmdir -- "$staging_dir"
+  return 1
 
 }
 
@@ -1969,7 +1978,10 @@ if [ "$OBFUSCATE" ]; then
     obfuscate
 fi
 
-archive
+if ! archive; then
+  techo "Could not create the archive. Collected files were preserved in ${TMPDIR_BASE}" >&2
+  exit 1
+fi
 cleanup
 echo "$(timestamp): Finished"
 if [ "$DISTRO" = "pod" ]; then
