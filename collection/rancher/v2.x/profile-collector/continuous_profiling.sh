@@ -40,7 +40,7 @@ techo() {
 set_rancher_log_level() {
   local level="$1"
 
-  kubectl --namespace cattle-system get pods -l app=rancher --no-headers -o custom-columns=name:.metadata.name | while read rancherpod; do
+  kubectl --namespace cattle-system get pods -l app=rancher --no-headers -o custom-columns=name:.metadata.name | while read -r rancherpod; do
     techo Setting "$rancherpod" "$level" logging
     kubectl --namespace cattle-system exec "$rancherpod" -c rancher -- loglevel --set "$level"
   done
@@ -137,31 +137,32 @@ collect_rancher_pod() {
 
   local pod="$1"
 
-  for profile in ${PROFILES[@]}; do
-    techo Getting $profile profile for $pod
+  for profile in "${PROFILES[@]}"; do
+    techo Getting "$profile" profile for "$pod"
     if [ "$profile" == "profile" ]; then
-      kubectl exec -n $NAMESPACE $pod -c ${CONTAINER} -- curl -s http://localhost:6060/debug/pprof/${profile}?seconds=${DURATION} >${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')
+      kubectl exec -n "$NAMESPACE" "$pod" -c "$CONTAINER" -- curl -s "http://localhost:6060/debug/pprof/${profile}?seconds=${DURATION}" >"${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')"
     else
-      kubectl exec -n $NAMESPACE $pod -c ${CONTAINER} -- curl -s http://localhost:6060/debug/pprof/${profile} >${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')
+      kubectl exec -n "$NAMESPACE" "$pod" -c "$CONTAINER" -- curl -s "http://localhost:6060/debug/pprof/${profile}" >"${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')"
     fi
   done
 
   collect_pod "$pod" "$NAMESPACE" "$CONTAINER" "$TMPDIR"
 
   if [ "$APP" == "rancher" ]; then
-    techo Getting rancher-audit-logs for $pod
-    kubectl logs --since 5m -n $NAMESPACE $pod -c rancher-audit-log >${TMPDIR}/${pod}-audit.log
+    techo Getting rancher-audit-logs for "$pod"
+    kubectl logs --since 5m -n "$NAMESPACE" "$pod" -c rancher-audit-log >"${TMPDIR}/${pod}-audit.log"
     echo
 
     techo Getting metrics for Rancher
-    kubectl exec -n $NAMESPACE $pod -c ${CONTAINER} -- bash -c 'curl -s -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" -k https://127.0.0.1/metrics' >${TMPDIR}/$pod-metrics.txt
+    # shellcheck disable=SC2016  # $(cat ...) must expand inside the pod, not on the collector
+    kubectl exec -n "$NAMESPACE" "$pod" -c "$CONTAINER" -- bash -c 'curl -s -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" -k https://127.0.0.1/metrics' >"${TMPDIR}/$pod-metrics.txt"
     echo
   fi
 }
 
 collect_rancher() {
 
-  for pod in $(kubectl -n $NAMESPACE get pods -l app=${APP} --no-headers -o custom-columns=name:.metadata.name); do
+  for pod in $(kubectl -n "$NAMESPACE" get pods -l "app=${APP}" --no-headers -o custom-columns=name:.metadata.name); do
     collect_rancher_pod "$pod" &
   done
 
@@ -170,14 +171,14 @@ collect_rancher() {
 
 collect_fleet() {
 
-  pod=$(kubectl -n $NAMESPACE get pods -l app=${APP} --no-headers -o custom-columns=name:.metadata.name)
+  pod=$(kubectl -n "$NAMESPACE" get pods -l "app=${APP}" --no-headers -o custom-columns=name:.metadata.name)
 
-  for profile in ${PROFILES[@]}; do
-    techo Getting $profile profile for $pod
+  for profile in "${PROFILES[@]}"; do
+    techo Getting "$profile" profile for "$pod"
     if [ "$profile" == "profile" ]; then
-      curl -s http://localhost:60601/debug/pprof/${profile}?seconds=${DURATION} >${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')
+      curl -s "http://localhost:60601/debug/pprof/${profile}?seconds=${DURATION}" >"${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')"
     else
-      curl -s http://localhost:60601/debug/pprof/${profile} >${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')
+      curl -s "http://localhost:60601/debug/pprof/${profile}" >"${TMPDIR}/${pod}-${profile}-$(date +'%Y-%m-%dT%H_%M_%S')"
     fi
   done
 
@@ -1325,17 +1326,17 @@ collect() {
 
   while true; do
 
-    TMPDIR=$(mktemp -d $MKTEMP_BASEDIR) || {
+    TMPDIR=$(mktemp -d ${MKTEMP_BASEDIR:+"$MKTEMP_BASEDIR"}) || {
       techo 'Creating temporary directory failed, please check options'
       exit 1
     }
     techo "Created ${TMPDIR}"
     echo
 
-    echo "Start: $(date -Iseconds)" >>${TMPDIR}/timestamps.txt
+    echo "Start: $(date -Iseconds)" >>"${TMPDIR}/timestamps.txt"
 
-    kubectl top pods -A >>${TMPDIR}/top-pods.txt
-    kubectl top nodes >>${TMPDIR}/top-nodes.txt
+    kubectl top pods -A >>"${TMPDIR}/top-pods.txt"
+    kubectl top nodes >>"${TMPDIR}/top-nodes.txt"
 
     if [ "$APP" == "rancher" ] || [ "$APP" == "cattle-cluster-agent" ]; then
       collect_rancher
@@ -1344,12 +1345,12 @@ collect() {
     fi
 
     techo "Getting leases"
-    kubectl get leases -n kube-system >${TMPDIR}/leases.txt
+    kubectl get leases -n kube-system >"${TMPDIR}/leases.txt"
 
     techo "Getting pod details"
-    kubectl get pods -A -o wide >${TMPDIR}/pods-wide.txt
+    kubectl get pods -A -o wide >"${TMPDIR}/pods-wide.txt"
 
-    echo "End:   $(date -Iseconds)" >>${TMPDIR}/timestamps.txt
+    echo "End:   $(date -Iseconds)" >>"${TMPDIR}/timestamps.txt"
 
     if [ "$OBFUSCATE" = true ]; then
       techo "Obfuscating collected files"
@@ -1363,14 +1364,14 @@ collect() {
 
     FILENAME="${PREFIX}-profiles-$(date +'%Y-%m-%d_%H_%M').tar.xz"
     techo "Creating tarball ${FILENAME}"
-    tar cfJ /tmp/${FILENAME} --directory ${TMPDIR}/ .
+    tar cfJ "/tmp/${FILENAME}" --directory "${TMPDIR}"/ .
 
     # Upload to Azure Blob Storage if URL was set
     if [ -n "$BLOB_URL" ]; then
       techo "Uploading ${FILENAME}"
-      curl -H "x-ms-blob-type: BlockBlob" --upload-file /tmp/${FILENAME} "${BLOB_URL}/${FILENAME}?${BLOB_TOKEN}"
+      curl -H "x-ms-blob-type: BlockBlob" --upload-file "/tmp/${FILENAME}" "${BLOB_URL}/${FILENAME}?${BLOB_TOKEN}"
     else
-      tar rf "$MAIN_FILENAME" /tmp/${FILENAME}
+      tar rf "$MAIN_FILENAME" "/tmp/${FILENAME}"
     fi
 
     echo
@@ -1378,7 +1379,7 @@ collect() {
     echo
 
     techo "Sleeping ${SLEEP} seconds before next capture..."
-    sleep ${SLEEP}
+    sleep "$SLEEP"
   done
 
 }
@@ -1395,7 +1396,7 @@ while getopts "a:p:d:s:t:l:oh" opt; do
     IFS=',' read -r -a PROFILES <<<"${OPTARG}"
 
     # Check if the array is populated correctly (for debugging)
-    techo "Profiles array: ${PROFILES[@]}"
+    techo "Profiles array: ${PROFILES[*]}"
     ;;
   s)
     SLEEP="${OPTARG}"
