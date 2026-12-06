@@ -103,7 +103,7 @@ help() {
   -t    Time of CPU profile collections
   -l    Log level of the Rancher pods: debug or trace
   -o    Obfuscate identifiers and redact credentials before packaging.
-        Requires python3. The obfuscator is included in this script.
+        Requires python3 3.8 or newer. The obfuscator is included in this script.
         Writes profile-obfuscation-map.json in the current directory.
         Do not upload that file.
   -h    This help"
@@ -1309,6 +1309,10 @@ collect() {
   if [ "$OBFUSCATE" = true ]; then
     if ! command -v python3 >/dev/null 2>&1; then
       techo "python3 is required for -o. Refusing to collect unredacted data."
+      exit 1
+    fi
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+      techo "-o needs python3 3.8 or newer, found $(python3 -V 2>&1). Refusing to collect unredacted data."
       exit 1
     fi
     techo "Obfuscation enabled. Mapping file: ${OBFUSCATE_MAP}"

@@ -23,7 +23,7 @@ The script needs to be downloaded and run with a kubeconfig file for the Rancher
     ```bash
     curl -OLs https://raw.githubusercontent.com/rancherlabs/support-tools/master/collection/rancher/v2.x/profile-collector/continuous_profiling.sh
     ```
-  `-o` needs `python3`. The obfuscator is included in the script, so there is no second file to download.
+  `-o` needs `python3` 3.8 or newer. The obfuscator is included in the script, so there is no second file to download.
  
 - Run the script:
   ```bash
@@ -46,7 +46,7 @@ Rancher 2.x profile-collector
   -t    Time of CPU profile collections
   -l    Log level of the Rancher pods: debug or trace
   -o    Obfuscate identifiers and redact credentials before packaging.
-        Requires python3. The obfuscator is included in this script.
+        Requires python3 3.8 or newer. The obfuscator is included in this script.
         Writes profile-obfuscation-map.json in the current directory.
         Do not upload that file.
   -h    This help
@@ -54,7 +54,7 @@ Rancher 2.x profile-collector
 
 ## Obfuscation
 
-`-o` rewrites each capture before it is packed. The same cluster object keeps the same token for the whole run, so samples can still be lined up. `python3` is required. The obfuscator is embedded in `continuous_profiling.sh`.
+`-o` rewrites each capture before it is packed. The same cluster object keeps the same token for the whole run, so samples can still be lined up. `python3` 3.8 or newer is required. The obfuscator is embedded in `continuous_profiling.sh`.
 
 The pass replaces IPv4 and IPv6 addresses, node names (including short names such as `ip-10-1-2-3`), namespace, pod, service, and secret names, Rancher cluster, project, and user IDs, user names and groups found in audit records, Kubernetes UIDs (including the `<name>_<uid>` form that kube-system lease holders use), and other DNS names. Bearer tokens, JWTs, private keys, and values next to `password`, `secret`, or `token` are redacted to `***`. Those credential values are not stored in the mapping file.
 
