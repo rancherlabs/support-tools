@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Behavior tests for obfuscate_profiles.py."""
 
+import contextlib
 import gzip
+import io
 import ipaddress
 import json
 import os
@@ -229,10 +231,6 @@ class ObfuscateTests(unittest.TestCase):
                     }
                 ]
             },
-            ("get", "ns"): {"items": [{"metadata": {"name": "cattle-system"}}]},
-            ("get", "pods", "-A"): {"items": [{"metadata": {"name": "rancher-799f4c9f4-xk2pq"}}]},
-            ("get", "svc", "-A"): {"items": [{"metadata": {"name": "kubernetes"}}]},
-            ("get", "secrets", "-A"): {"items": [{"metadata": {"name": "tls-rancher"}}]},
             ("get", "users.management.cattle.io"): {
                 "items": [
                     {
@@ -257,10 +255,20 @@ class ObfuscateTests(unittest.TestCase):
             },
         }
 
+        names = {
+            ("get", "ns"): ["cattle-system"],
+            ("get", "pods", "-A"): ["rancher-799f4c9f4-xk2pq"],
+            ("get", "svc", "-A"): ["kubernetes"],
+            ("get", "secrets", "-A"): ["tls-rancher"],
+        }
+
         def run(args):
             return docs.get(tuple(args))
 
-        inventory = obf.collect_inventory(run)
+        def lines(args):
+            return names.get(tuple(args))
+
+        inventory = obf.collect_inventory(run, lines)
         self.assertIn("10.1.2.3", inventory["ip"])
         self.assertIn("ip-10-1-2-3", inventory["node"])
         self.assertIn("worker-a.example.com", inventory["node"])
@@ -273,6 +281,39 @@ class ObfuscateTests(unittest.TestCase):
         self.assertNotIn("local", inventory["name"])
         for value in inventory["ip"]:
             ipaddress.ip_address(value)
+
+    def test_names_are_masked_on_every_cycle(self):
+        """A map reused across cycles must not switch name substitution off."""
+        body = "scheduled on ip-10-1-2-3 in cattle-system\n"
+        self.write("rancher-799f4c9f4-xk2pq.log", body)
+        first = self.run_obfuscate()
+        pod_token = first["entries"]["rancher-799f4c9f4-xk2pq"]
+        first_text = self.read(pod_token + ".log")
+
+        os.remove(os.path.join(self.root, pod_token + ".log"))
+        self.write("rancher-799f4c9f4-xk2pq.log", body)
+        second = self.run_obfuscate()
+        second_text = self.read(pod_token + ".log")
+
+        for text in (first_text, second_text):
+            self.assertNotIn("cattle-system", text)
+            self.assertNotIn("ip-10-1-2-3", text)
+        self.assertEqual(first["entries"]["cattle-system"], second["entries"]["cattle-system"])
+        self.assertEqual(first_text, second_text)
+
+    def test_inventory_failure_is_reported(self):
+        def run(args):
+            return None
+
+        def lines(args):
+            return None
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            inventory = obf.collect_inventory(run, lines)
+        self.assertEqual(inventory, {kind: [] for kind in obf.INVENTORY_ORDER})
+        self.assertIn("inventory incomplete", stderr.getvalue())
+        self.assertIn("kubectl get secrets -A", stderr.getvalue())
 
     def test_names_are_learned_from_the_capture_itself(self):
         self.write(

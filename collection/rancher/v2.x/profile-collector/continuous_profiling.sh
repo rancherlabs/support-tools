@@ -245,11 +245,15 @@ import re
 import secrets
 import subprocess
 import sys
+import zlib
 
 RANCHER_ID_RE = re.compile(r"\b(?:c-m-|c-|p-|u-)[a-z0-9]{5,12}\b")
 TOKEN_RESOURCE_RE = re.compile(r"\b(?:kubeconfig-u-|token-)[a-z0-9]{5,12}\b")
+# Lookarounds rather than \b: kube-system lease holders are recorded as
+# "<pod>_<uid>", and "_" is a word character, so \b never matched there.
 UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"(?<![0-9a-fA-F-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F-])"
 )
 OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 IPV4_RE = re.compile(rf"\b(?:{OCTET}\.){{3}}{OCTET}\b")
@@ -562,7 +566,9 @@ def unpack_profile(data):
     if data.startswith(b"\x1f\x8b"):
         try:
             return gzip.decompress(data), True
-        except OSError:
+        except (OSError, EOFError, zlib.error):
+            # Truncated or corrupt captures land here. obfuscate_tree turns a
+            # profile in this state into a hard failure instead of a pass-through.
             return None, False
     return data, False
 
@@ -819,6 +825,7 @@ class Mapper:
         self.salt, self.entries = load_map(path)
         self.strong = []
         self.weak = []
+        self._bucketed = set()
 
     def token_for(self, kind, value):
         if value in self.entries:
@@ -843,14 +850,15 @@ class Mapper:
         if not usable_name(value):
             return
         value = value.strip()
-        if value in self.entries:
-            return
-        kind = classify(value, kind)
-        self.token_for(kind, value)
-        if is_strong(value):
-            self.strong.append(value)
-        else:
-            self.weak.append(value)
+        if value not in self.entries:
+            self.token_for(classify(value, kind), value)
+        # Bucket the name even when it is already in the map. Every cycle after
+        # the first loads the map from disk, and returning early here left
+        # strong/weak empty, so no inventory name was substituted at all.
+        bucket = self.strong if is_strong(value) else self.weak
+        if value not in self._bucketed:
+            self._bucketed.add(value)
+            bucket.append(value)
 
     def add_inventory(self, inventory):
         for kind in INVENTORY_ORDER:
@@ -1114,6 +1122,7 @@ def _kubectl_json(args):
             capture_output=True,
             text=True,
             timeout=60,
+            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1125,10 +1134,49 @@ def _kubectl_json(args):
         return None
 
 
-def collect_inventory(run=None):
+def _kubectl_names(args):
+    """Names only, one per line.
+
+    Used for the kinds where nothing but metadata.name is needed, so a capture
+    does not pull whole objects into memory: "kubectl get secrets -A -o json"
+    returns every secret's data, where this returns a few KiB.
+    """
+    try:
+        proc = subprocess.run(
+            ["kubectl", *list(args), "-o", "custom-columns=NAME:.metadata.name", "--no-headers"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def collect_inventory(run=None, lines=None):
     run = run or _kubectl_json
+    lines = lines or _kubectl_names
     inventory = {kind: [] for kind in INVENTORY_ORDER}
-    nodes = run(["get", "nodes"])
+    failed = []
+
+    def objects(args):
+        document = run(args)
+        if document is None:
+            failed.append("kubectl " + " ".join(args))
+        return document
+
+    def names(args):
+        values = lines(args)
+        if values is None:
+            failed.append("kubectl " + " ".join(args))
+            return []
+        return values
+
+    nodes = objects(["get", "nodes"])
     if nodes:
         for item in nodes.get("items", []):
             meta = item.get("metadata") or {}
@@ -1146,24 +1194,31 @@ def collect_inventory(run=None):
                     inventory["ip"].append(value)
                 except ValueError:
                     inventory["node"].append(value)
-    namespaces = run(["get", "ns"])
-    inventory["ns"].extend(_strings_from_items(namespaces, []))
-    inventory["pod"].extend(_strings_from_items(run(["get", "pods", "-A"]), []))
-    inventory["svc"].extend(_strings_from_items(run(["get", "svc", "-A"]), []))
-    inventory["sec"].extend(_strings_from_items(run(["get", "secrets", "-A"]), []))
+    inventory["ns"].extend(names(["get", "ns"]))
+    inventory["pod"].extend(names(["get", "pods", "-A"]))
+    inventory["svc"].extend(names(["get", "svc", "-A"]))
+    inventory["sec"].extend(names(["get", "secrets", "-A"]))
     inventory["user"].extend(
         _strings_from_items(
-            run(["get", "users.management.cattle.io"]),
+            objects(["get", "users.management.cattle.io"]),
             ["displayName", "username", "principalIds"],
         )
     )
     inventory["group"].extend(
-        _strings_from_items(run(["get", "groups.management.cattle.io"]), ["displayName"])
+        _strings_from_items(objects(["get", "groups.management.cattle.io"]), ["displayName"])
     )
     for kind in ("clusters.management.cattle.io", "projects.management.cattle.io"):
-        for value in _strings_from_items(run(["get", kind]), ["displayName"]):
+        for value in _strings_from_items(objects(["get", kind]), ["displayName"]):
             if value != "local":
                 inventory["name"].append(value)
+    if failed:
+        # A missing kind is not fatal, but names of that kind are then only
+        # caught by the pattern passes, so say so instead of archiving quietly.
+        print(
+            "warning: inventory incomplete, obfuscation may be weaker; failed: %s"
+            % ", ".join(failed),
+            file=sys.stderr,
+        )
     return inventory
 
 
@@ -1191,6 +1246,8 @@ def obfuscate_tree(root, map_path, inventory):
         elif kind == "text":
             texts[path] = payload
         else:
+            if PROFILE_FILE_RE.match(os.path.basename(path)):
+                raise ValueError("unreadable profile, refusing to archive: %s" % path)
             counts["skipped"] += 1
     for path in paths:
         mapper.learn_filename(os.path.basename(path))
@@ -1206,7 +1263,7 @@ def obfuscate_tree(root, map_path, inventory):
         if rewrite_pprof(path, payload, gzipped, mapper):
             counts["pprof"] += 1
         else:
-            counts["skipped"] += 1
+            raise ValueError("could not rewrite profile, refusing to archive: %s" % path)
     for path in paths:
         directory, name = os.path.split(path)
         renamed = mapped_filename(name, mapper.entries)
