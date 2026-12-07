@@ -390,7 +390,11 @@ system-sles() {
 
 system-azure() {
 
-  journalctl -u systemd-networkd --no-pager > "${TMPDIR}/systeminfo/azure-journal-networkd" 2>&1
+  # Apply the same window as journald-log so -S/-s and -E/-e are honoured here too
+  local -a AZURE_JOURNALCTL_CMD=(journalctl -u systemd-networkd --no-pager)
+  [ -n "${JOURNAL_SINCE[*]}" ] && AZURE_JOURNALCTL_CMD+=("${JOURNAL_SINCE[@]}")
+  [ -n "${UNTIL_FLAG[*]}" ] && AZURE_JOURNALCTL_CMD+=("${UNTIL_FLAG[@]}")
+  "${AZURE_JOURNALCTL_CMD[@]}" > "${TMPDIR}/systeminfo/azure-journal-networkd" 2>&1
   systemctl status apparmor > "${TMPDIR}/systeminfo/azure-statusapparmor" 2>&1
   if [ -f /sys/kernel/security/apparmor/profiles ]; then
     cp /sys/kernel/security/apparmor/profiles "${TMPDIR}/systeminfo/azure-apparmorprofiles"
@@ -1144,14 +1148,19 @@ var-log() {
 
 journald-log() {
 
-  local -a JOURNALCTL_CMD=(journalctl --since "$JOURNAL_START")
+  local -a JOURNALCTL_CMD=(journalctl)
+  [ -n "${JOURNAL_SINCE[*]}" ] && JOURNALCTL_CMD+=("${JOURNAL_SINCE[@]}")
   [ -n "${UNTIL_FLAG[*]}" ] && JOURNALCTL_CMD+=("${UNTIL_FLAG[@]}")
 
   techo "Collecting system logs from journald"
   mkdir -p "${TMPDIR}/journald"
   for JOURNALD_LOG in "${JOURNALD_LOGS[@]}"; do
     if grep "$JOURNALD_LOG.service" "${TMPDIR}/systeminfo/systemd-unit-files" > /dev/null 2>&1; then
-      "${JOURNALCTL_CMD[@]}" --unit="$JOURNALD_LOG" > "${TMPDIR}/journald/$JOURNALD_LOG"
+      # Keep stderr out of the unit log and in the collector log: a failed journalctl
+      # otherwise leaves an empty file in the bundle with the reason only on the console
+      if ! "${JOURNALCTL_CMD[@]}" --unit="$JOURNALD_LOG" > "${TMPDIR}/journald/$JOURNALD_LOG" 2>> "${TMPDIR}/collector-output.log"; then
+        techo "[!] journalctl failed for ${JOURNALD_LOG}, see collector-output.log"
+      fi
     fi
   done
 
@@ -1794,6 +1803,8 @@ help() {
   -e    End day of journald and docker log collection. Specify the number of days before the current time (ex: -e 5)
   -S    Start date of journald and docker log collection. (ex: -S 2022-12-05)
   -E    End date of journald and docker log collection. (ex: -E 2022-12-07)
+        A date without a time is midnight, so -E 2022-12-07 excludes all of Dec 7.
+        Include a time to cover it (ex: -E '2022-12-07 23:59:59').
   -r    Override k8s distribution if not automatically detected (rke|k3s|rke2|kubeadm)
   -p    When supplied runs with the default nice/ionice priorities, otherwise use the lowest priorities
   -f    Force log collection if the minimum space isn't available
@@ -1810,7 +1821,16 @@ timestamp() {
 
 techo() {
 
-  echo "$(timestamp): $*" | tee -a "${TMPDIR}/collector-output.log"
+  local msg
+  msg="$(timestamp): $*"
+  # Nothing sets TMPDIR until setup() runs, so fall back to stderr rather than
+  # writing to /collector-output.log at the filesystem root.
+  if [ -n "${TMPDIR}" ]
+    then
+      echo "$msg" | tee -a "${TMPDIR}/collector-output.log"
+    else
+      echo "$msg" >&2
+  fi
 
 }
 
@@ -1909,6 +1929,32 @@ if [ -n "$START_DAY" ] && [ -n "$END_DAY" ] && [ "$END_DAY" -ge "$START_DAY" ]
   then
     techo "Start day should be greater than end day"
     exit 1
+fi
+
+# journalctl only reports an inverted window at collection time, which leaves empty
+# journald files in the bundle, so resolve the window here instead.
+# Values date(1) cannot parse are left to journalctl rather than rejected here.
+JOURNAL_SINCE=(--since "$JOURNAL_START")
+if [ -n "${UNTIL_FLAG[*]}" ]
+  then
+    SINCE_EPOCH=$(date -d "$JOURNAL_START" +%s 2>/dev/null)
+    UNTIL_EPOCH=$(date -d "${UNTIL_FLAG[1]}" +%s 2>/dev/null)
+    if [ -n "$SINCE_EPOCH" ] && [ -n "$UNTIL_EPOCH" ] && [ "$SINCE_EPOCH" -gt "$UNTIL_EPOCH" ]
+      then
+        if [ -n "${SINCE_FLAG[*]}" ]
+          then
+            # Both bounds came from the user, so an inverted range is a mistake: stop.
+            techo "Start date (${JOURNAL_START}) must be before end date (${UNTIL_FLAG[1]})"
+            techo "Set -S or -s to a date before -E, or drop -E."
+            exit 1
+          else
+            # Only an end bound was given and the default start predates it. The default
+            # is a size cap, not a floor, so drop it and collect everything up to the end
+            # bound, which is what docker logs already does for the same flags.
+            techo "[!] Default ${DEFAULT_LOG_DAYS}-day start is after ${UNTIL_FLAG[1]}, collecting all journald entries up to ${UNTIL_FLAG[1]}"
+            JOURNAL_SINCE=()
+        fi
+    fi
 fi
 
 KUBECTL_SINCE_FLAG=(--since="$(( ${START_DAY:=$DEFAULT_LOG_DAYS} * 24 ))h")
