@@ -20,6 +20,7 @@ K8S_OBJECTS_NAMESPACED=(apiservices configmaps cronjobs deployments daemonsets e
 
 # Default days log files to include
 DEFAULT_LOG_DAYS=7
+JOURNAL_START="${DEFAULT_LOG_DAYS} days ago"
 
 # Minimum space needed to run the script (MB)
 SPACE=1536
@@ -1143,20 +1144,14 @@ var-log() {
 
 journald-log() {
 
-  if [ -n "${START_DAY}" ]
-    then
-      DEFAULT_LOG_DAYS="$START_DAY"
-  fi
-
-  JOURNALCTL_CMD=(journalctl)
-  [ -n "${SINCE_FLAG[*]}" ] && JOURNALCTL_CMD+=("${SINCE_FLAG[@]}")
+  local -a JOURNALCTL_CMD=(journalctl --since "$JOURNAL_START")
   [ -n "${UNTIL_FLAG[*]}" ] && JOURNALCTL_CMD+=("${UNTIL_FLAG[@]}")
 
   techo "Collecting system logs from journald"
   mkdir -p "${TMPDIR}/journald"
   for JOURNALD_LOG in "${JOURNALD_LOGS[@]}"; do
     if grep "$JOURNALD_LOG.service" "${TMPDIR}/systeminfo/systemd-unit-files" > /dev/null 2>&1; then
-      "${JOURNALCTL_CMD[@]}" --unit="$JOURNALD_LOG" --since "${DEFAULT_LOG_DAYS} days ago" > "${TMPDIR}/journald/$JOURNALD_LOG"
+      "${JOURNALCTL_CMD[@]}" --unit="$JOURNALD_LOG" > "${TMPDIR}/journald/$JOURNALD_LOG"
     fi
   done
 
@@ -1845,6 +1840,7 @@ while getopts "c:d:s:e:S:E:r:fpohDCN" opt; do
       START_DAY="$OPTARG"
       START=$(date -d "-$OPTARG days" '+%Y-%m-%d')
       SINCE_FLAG=(--since "$START")
+      JOURNAL_START="$OPTARG days ago"
       techo "Logging since $START"
       ;;
     e)
@@ -1855,6 +1851,7 @@ while getopts "c:d:s:e:S:E:r:fpohDCN" opt; do
       ;;
     S)
       SINCE_FLAG=(--since "$OPTARG")
+      JOURNAL_START="$OPTARG"
       techo "Collecting logs starting $OPTARG"
       ;;
     E)
