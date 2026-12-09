@@ -3072,11 +3072,11 @@ report_unobfuscated() {
 
 stop_background() {
 
-  local pids
-  pids=$(jobs -p 2>/dev/null)
-  if [ -n "$pids" ]
+  local -a pids
+  mapfile -t pids < <(jobs -p 2>/dev/null)
+  if [ "${#pids[@]}" -gt 0 ]
     then
-      kill $pids 2>/dev/null
+      kill "${pids[@]}" 2>/dev/null
       wait 2>/dev/null
   fi
 
