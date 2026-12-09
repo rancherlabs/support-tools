@@ -55,9 +55,17 @@ setup() {
     then
       LOGNAME_SUFFIX="-node"
   fi
-  LOGNAME="$(hostname)${LOGNAME_SUFFIX}-$(date +'%Y-%m-%d_%H_%M_%S')"
-  mkdir -p "${TMPDIR_BASE}/${LOGNAME}"
-  TMPDIR="${TMPDIR_BASE}/${LOGNAME}"
+  if [ "$OBFUSCATE" = "true" ]
+    then
+      # With -o the archive is expected to carry no identifiers, so the node
+      # name must not end up in the archive name or in the top level member
+      # path. The engine still renames any inner component that embeds one.
+      ARCHIVE_BASE="collection${LOGNAME_SUFFIX}-$(date +'%Y-%m-%d_%H_%M_%S')"
+    else
+      ARCHIVE_BASE="$(hostname)${LOGNAME_SUFFIX}-$(date +'%Y-%m-%d_%H_%M_%S')"
+  fi
+  mkdir -p "${TMPDIR_BASE}/${ARCHIVE_BASE}"
+  TMPDIR="${TMPDIR_BASE}/${ARCHIVE_BASE}"
   export PATH=$PATH:/usr/local/bin:/opt/rke2/bin:/opt/bin
 
 }
@@ -1552,221 +1560,1411 @@ timeout_cmd() {
 archive() {
 
   DIR_NAME=$(dirname "$TMPDIR_BASE")
-  if tar -czf "${DIR_NAME}/${LOGNAME}.tar.gz" -C "$TMPDIR_BASE" .
+  local archive_path="${DIR_NAME}/${ARCHIVE_BASE}.tar.gz"
+  local tar_err status
+
+  tar_err=$(tar -czf "$archive_path" -C "$TMPDIR_BASE" . 2>&1 >/dev/null)
+  status=$?
+  if [ "$status" -ne 0 ]
     then
-      techo "Created ${DIR_NAME}/${LOGNAME}.tar.gz"
-    else
-      techo "Creating the tar archive did not complete successfully"
+      # A partial archive still looks like a valid .tar.gz, so quarantine it
+      # instead of leaving it where it could be uploaded as a complete
+      # collection.
+      if [ -f "$archive_path" ]
+        then
+          mv -f "$archive_path" "${archive_path}.incomplete" 2>/dev/null
+      fi
+      techo "Creating the tar archive did not complete successfully (tar exit ${status})"
+      printf '%s\n' "$tar_err" >&2
+      return 1
   fi
+
+  # Cheap integrity check: the listing has to decompress cleanly.
+  if ! tar -tzf "$archive_path" >/dev/null 2>&1
+    then
+      mv -f "$archive_path" "${archive_path}.incomplete" 2>/dev/null
+      techo "The archive failed its integrity check and was quarantined"
+      return 1
+  fi
+
+  techo "Created ${archive_path}"
+  return 0
 
 }
 
 obfuscate() {
 
-  if command -v python3 >/dev/null 2>&1
+  if ! command -v python3 >/dev/null 2>&1
     then
-      techo "Obfuscating $TMPDIR_BASE"
-      run-obf-python
-  else
-    techo "Could not find python3, skipping obfuscation..."
+      console "[!] python3 not found: obfuscation cannot run"
+      return 2
   fi
-}
 
-run-obf-python() {
+  techo "Obfuscating ${TMPDIR_BASE}"
 
-python3 - "$TMPDIR_BASE" << EOF
+  # Default the map next to the archive, named after it, so two collections
+  # in the same output directory cannot share or contaminate each other's
+  # mapping. It is never inside the tree being obfuscated.
+  local map_path
+  if [ -n "${ARCHIVE_BASE:-}" ]; then
+    map_path="$(dirname "$TMPDIR_BASE")/${ARCHIVE_BASE}.obfuscation-map.json"
+  else
+    # Standalone mode: setup() never ran, so there is no archive name.
+    map_path="$(dirname "$TMPDIR_BASE")/$(basename "$TMPDIR_BASE").obfuscation-map.json"
+  fi
+
+  local -a obf_args=(--root "$TMPDIR_BASE")
+  [ -n "${OBFUSCATE_SEED}" ] && obf_args+=(--seed "$OBFUSCATE_SEED")
+  obf_args+=(--map "$map_path")
+  [ "${OBFUSCATE_ALLOW_SKIPPED}" = "true" ] && obf_args+=(--allow-skipped)
+  [ "${OBFUSCATE_NO_RENAME}" = "true" ] && obf_args+=(--no-rename)
+
+  local item
+  for item in ${OBFUSCATE_HOSTS[@]+"${OBFUSCATE_HOSTS[@]}"}; do
+    obf_args+=(--known-host "$item")
+  done
+  for item in ${OBFUSCATE_USERS[@]+"${OBFUSCATE_USERS[@]}"}; do
+    obf_args+=(--known-user "$item")
+  done
+
+  local summary status
+  summary=$(python3 - "${obf_args[@]}" << 'PYEOF'
 #!/usr/bin/env python3
+"""Obfuscation engine for rancher2_logs_collector.sh.
+
+Design notes (the "why" lives in the plan):
+
+  * Keyed, deterministic mapping (HMAC-SHA256). No word lists, so there is
+    nothing to exhaust and no malformed tokens.
+  * IPv4/IPv6 stay syntactically valid addresses. A keyed per-octet
+    permutation hides the real ranges while preserving subnet structure, so
+    "these two hosts are in the same /24" still holds after obfuscation.
+  * Hostnames are dictionary driven. The engine harvests node names and
+    hostnames from the collection itself (the first column of
+    `kubectl get nodes`, `hostname`/`hostname -f`, `/etc/hosts`, DNS search
+    domains and certificate CN/SAN entries) and only replaces those. There is
+    no "looks like a hostname" heuristic, so CRD names, API groups, PVC names,
+    sysctl keys and Calico labels are left readable. A hostname that is not in
+    the harvested set is left alone; host obfuscation is best effort.
+  * Users are the non-system accounts. Locally those are harvested from
+    `/etc/passwd` (UID >= 1000) and from the accounts the collection actually
+    shows in `ps` and the system logs.
+  * UUIDs, 32/64 character hex IDs, certificate serials and version strings
+    are programmatic values, not identifiers, and are left alone.
+  * One regex pass per file with a callback, so overlapping tokens cannot
+    corrupt each other and the output does not depend on iteration order.
+  * Streaming and byte oriented: no whole-file reads, no decode failures,
+    arbitrary bytes round-trip unchanged.
+  * Atomic rewrite preserving mode, ownership and mtime. Symlinks and
+    non-regular files are skipped and reported, never followed.
+  * Verification runs inline while writing, so the tree is walked once.
+  * A map file makes a re-run over a leftover tree idempotent and resumable.
+    It is never written inside the tree being obfuscated.
+
+stdout carries a summary with counts only. Anything identifying - leak
+reports, skipped paths, the map location - goes to stderr, because the caller
+appends stdout to a log file that ends up inside the archive.
+"""
+
+import argparse
+import binascii
+import bz2
+import glob
+import gzip
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
-import socket
+import stat
 import sys
-import random
+import tempfile
+import time
+import zlib
 
-#TODO implement logging
-adjectives = ['abandoned', 'abdominal', 'abhorrent', 'abiding', 'abject', 'able', 'able-bodied', 'abnormal', 'abounding', 'abrasive', 'abrupt', 'absent', 'absentminded', 'absolute', 'absorbed', 'absorbing', 'abstracted', 'absurd', 'abundant', 'abysmal', 'academic', 'acceptable', 'accepting', 'accessible', 'accidental', 'acclaimed', 'accommodating', 'accompanying', 'accountable', 'accurate', 'accusative', 'accused', 'accusing', 'acerbic', 'achievable', 'aching', 'acid', 'acidic', 'acknowledged', 'acoustic', 'acrid', 'acrimonious', 'acrobatic', 'actionable', 'active', 'actual', 'adhoc', 'adamant', 'adaptable', 'adaptive', 'addicted', 'addictive', 'additional', 'adept', 'adequate', 'adhesive', 'adjacent', 'adjoining', 'adjustable', 'administrative', 'admirable', 'admired', 'admiring', 'adopted', 'adoptive', 'adorable', 'adored', 'adoring', 'adrenalized', 'adroit', 'advanced', 'advantageous', 'adventurous', 'adversarial', 'advisable', 'aerial', 'affable', 'affected', 'affectionate', 'affirmative', 'affordable', 'afraid', 'afternoon', 'ageless', 'aggravated', 'aggravating', 'aggressive', 'agitated', 'agonizing', 'agrarian', 'agreeable', 'aimless', 'airline', 'airsick', 'ajar', 'alarmed', 'alarming', 'alert', 'algebraic', 'alien', 'alienated', 'alike', 'alive', 'all', 'all-around', 'alleged', 'allowable', 'all-purpose', 'all-too-common', 'alluring', 'allusive', 'alone', 'aloof', 'alterable', 'alternating', 'alternative', 'amazed', 'amazing', 'ambiguous', 'ambitious', 'ambulant', 'ambulatory', 'amiable', 'amicable', 'amphibian', 'amused', 'amusing', 'an', 'ancient', 'anecdotal', 'anemic', 'angelic', 'angered', 'angry', 'angular', 'animal', 'animated', 'annoyed', 'annoying', 'annual', 'anonymous', 'another', 'antagonistic', 'anticipated', 'anticlimactic', 'anticorrosive', 'antiquated', 'antiseptic', 'antisocial', 'antsy', 'anxious', 'any', 'apathetic', 'apologetic', 'apologizing', 'appalling', 'appealing', 'appetizing', 'applauding', 'applicable', 'applicative', 'appreciative', 'apprehensive', 'approachable', 'approaching', 'appropriate', 'approving', 'approximate', 'aquatic', 'architectural', 'ardent', 'arduous', 'arguable', 'argumentative', 'arid', 'aristocratic', 'aromatic', 'arresting', 'arrogant', 'artful', 'artificial', 'artistic', 'artless', 'ashamed', 'aspiring', 'assertive', 'assignable', 'assorted', 'assumable', 'assured', 'assuring', 'astonished', 'astonishing', 'astounded', 'astounding', 'astringent', 'astronomical', 'astute', 'asymmetrical', 'athletic', 'atomic', 'atrocious', 'attachable', 'attainable', 'attentive', 'attractive', 'attributable', 'atypical', 'audacious', 'auspicious', 'authentic', 'authoritarian', 'authoritative', 'autobiographic', 'autographed', 'automatic', 'autonomous', 'available', 'avant-garde', 'avenging', 'average', 'avian', 'avid', 'avoidable', 'awake', 'awakening', 'aware', 'away', 'awesome', 'awful', 'awkward', 'axiomatic', 'babbling', 'baby', 'background', 'backhanded', 'bacterial', 'bad', 'bad-tempered', 'baffled', 'baffling', 'bald', 'balding', 'balmy', 'bandaged', 'banging', 'bankable', 'banned', 'bantering', 'barbaric', 'barbarous', 'barbequed', 'barefooted', 'barking', 'barren', 'bashful', 'basic', 'battered', 'batty', 'bawling', 'beady', 'beaming', 'bearable', 'beautiful', 'beckoning', 'bedazzled', 'bedazzling', 'beefy', 'beeping', 'befitting', 'befuddled', 'beginning', 'belching', 'believable', 'bellicose', 'belligerent', 'bellowing', 'bendable', 'beneficial', 'benevolent', 'benign', 'bent', 'berserk', 'best', 'betrayed', 'better', 'better off', 'better-late-than-never', 'bewildered', 'bewildering', 'bewitched', 'bewitching', 'biased', 'biblical', 'big', 'big-city', 'bigger', 'biggest', 'big-headed', 'bighearted', 'bigoted', 'bilingual', 'billable', 'billowy', 'binary', 'binding', 'bioactive', 'biodegradable', 'biographical', 'bite-sized', 'biting', 'bitter', 'bizarre', 'black', 'black-and-blue', 'blamable', 'blameless', 'bland', 'blank', 'blaring', 'blasphemous', 'blatant', 'blazing', 'bleached', 'bleak', 'bleary', 'bleary-eyed', 'blessed', 'blind', 'blindfolded', 'blinding', 'blissful', 'blistering', 'bloated', 'blonde', 'bloodied', 'blood-red', 'bloodthirsty', 'bloody', 'blooming', 'blossoming', 'blue', 'blundering', 'blunt', 'blurred', 'blurry', 'blushing', 'boastful', 'bodacious', 'bohemian', 'boiling', 'boisterous', 'bold', 'bookish', 'booming', 'boorish', 'bordering', 'bored', 'boring', 'born', 'bossy', 'both', 'bothered', 'bouncing', 'bouncy', 'boundless', 'bountiful', 'boyish', 'braided', 'brainless', 'brainy', 'brash', 'brassy', 'brave', 'brawny', 'brazen', 'breakable', 'breathable', 'breathless', 'breathtaking', 'breezy', 'bribable', 'brick', 'brief', 'bright', 'bright-eyed', 'bright-red', 'brilliant', 'briny', 'brisk', 'bristly', 'broad', 'broken', 'broken-hearted', 'bronchial', 'bronze', 'bronzed', 'brooding', 'brown', 'bruised', 'brunette', 'brutal', 'brutish', 'bubbly', 'budget', 'built-in', 'bulky', 'bumpy', 'bungling', 'buoyant', 'bureaucratic', 'burly', 'burnable', 'burning', 'bushy', 'busiest', 'business', 'bustling', 'busy', 'buzzing', 'cackling', 'caged', 'cagey', 'calculable', 'calculated', 'calculating', 'callous', 'calm', 'calming', 'camouflaged', 'cancelled', 'cancerous', 'candid', 'cantankerous', 'capable', 'capricious', 'captivated', 'captivating', 'captive', 'carefree', 'careful', 'careless', 'caring', 'carnivorous', 'carpeted', 'carsick', 'casual', 'catastrophic', 'catatonic', 'catchable', 'caustic', 'cautious', 'cavalier', 'cavernous', 'ceaseless', 'celebrated', 'celestial', 'centered', 'central', 'cerebral', 'ceremonial', 'certain', 'certifiable', 'certified', 'challenged', 'challenging', 'chance', 'changeable', 'changing', 'chanting', 'charging', 'charismatic', 'charitable', 'charmed', 'charming', 'chattering', 'chatting', 'chatty', 'cheap', 'cheapest', 'cheeky', 'cheerful', 'cheering', 'cheerless', 'cheery', 'chemical', 'chewable', 'chewy', 'chic', 'chicken', 'chief', 'childish', 'childlike', 'chilling', 'chilly', 'chivalrous', 'choice', 'choking', 'choppy', 'chronological', 'chubby', 'chuckling', 'chunky', 'cinematic', 'circling', 'circular', 'circumstantial', 'civil', 'civilian', 'civilized', 'clammy', 'clamoring', 'clandestine', 'clanging', 'clapping', 'clashing', 'classic', 'classical', 'classifiable', 'classified', 'classy', 'clean', 'cleanable', 'clear', 'cleared', 'clearheaded', 'clever', 'climatic', 'climbable', 'clinging', 'clingy', 'clinical', 'cliquish', 'clogged', 'cloistered', 'close', 'closeable', 'closed', 'close-minded', 'cloudless', 'cloudy', 'clownish', 'clueless', 'clumsy', 'cluttered', 'coachable', 'coarse', 'cockamamie', 'cocky', 'codified', 'coercive', 'cognitive', 'coherent', 'cohesive', 'coincidental', 'cold', 'coldhearted', 'collaborative', 'collapsed', 'collapsing', 'collectable', 'collegial', 'colloquial', 'colonial', 'colorful', 'colorless', 'colossal', 'combative', 'combined', 'comfortable', 'comforted', 'comforting', 'comical', 'commanding', 'commemorative', 'commendable', 'commercial', 'committed', 'common', 'communal', 'communicable', 'communicative', 'communist', 'compact', 'comparable', 'comparative', 'compassionate', 'compelling', 'competent', 'competitive', 'complacent', 'complaining', 'complete', 'completed', 'complex', 'compliant', 'complicated', 'complimentary', 'compound', 'comprehensive', 'compulsive', 'compulsory', 'computer', 'computerized', 'concealable', 'concealed', 'conceited', 'conceivable', 'concerned', 'concerning', 'concerted', 'concise', 'concurrent', 'condemned', 'condensed', 'condescending', 'conditional', 'confident', 'confidential', 'confirmable', 'confirmed', 'conflicted', 'conflicting', 'conformable', 'confounded', 'confused', 'confusing', 'congenial', 'congested', 'congressional', 'congruent', 'congruous', 'connectable', 'connected', 'connecting', 'connective', 'conscientious', 'conscious', 'consecutive', 'consensual', 'consenting', 'conservative', 'considerable', 'considerate', 'consistent', 'consoling', 'conspicuous', 'conspiratorial', 'constant', 'constitutional', 'constrictive', 'constructive', 'consumable', 'consummate', 'contagious', 'containable', 'contemplative', 'contemporary', 'contemptible', 'contemptuous', 'content', 'contented', 'contentious', 'contextual', 'continual', 'continuing', 'continuous', 'contoured', 'contractual', 'contradicting', 'contradictory', 'contrarian', 'contrary', 'contributive', 'contrite', 'controllable', 'controlling', 'controversial', 'convenient', 'conventional', 'conversational', 'convinced', 'convincing', 'convoluted', 'convulsive', 'cooing', 'cooked', 'cool', 'coolest', 'cooperative', 'coordinated', 'copious', 'coquettish', 'cordial', 'corner', 'cornered', 'corny', 'corporate', 'corpulent', 'correct', 'correctable', 'corrective', 'corresponding', 'corrosive', 'corrupt', 'corrupting', 'corruptive', 'cosmetic', 'cosmic', 'costly', 'cottony', 'coughing', 'courageous', 'courteous', 'covert', 'coveted', 'cowardly', 'cowering', 'coy', 'cozy', 'crabby', 'cracked', 'crackling', 'crafty', 'craggy', 'crammed', 'cramped', 'cranky', 'crashing', 'crass', 'craven', 'crawling', 'crazy', 'creaking', 'creaky', 'creative', 'credible', 'creeping', 'creepy', 'crestfallen', 'criminal', 'crisp', 'crispy', 'critical', 'crooked', 'cropped', 'cross', 'crossed', 'crotchety', 'crowded', 'crucial', 'crude', 'cruel', 'crumbling', 'crumbly', 'crumply', 'crunchable', 'crunching', 'crunchy', 'crushable', 'crushed', 'crusty', 'crying', 'cryptic', 'crystalline', 'crystallized', 'cuddly', 'culpable', 'cultural', 'cultured', 'cumbersome', 'cumulative', 'cunning', 'curable', 'curative', 'curious', 'curly', 'current', 'cursed', 'curt', 'curved', 'curvy', 'customary', 'cut', 'cute', 'cutting', 'cylindrical', 'cynical', 'daffy', 'daft', 'daily', 'dainty', 'damaged', 'damaging', 'damp', 'danceable', 'dandy', 'dangerous', 'dapper', 'daring', 'dark', 'darkened', 'dashing', 'daughterly', 'daunting', 'dawdling', 'day', 'dazed', 'dazzling', 'dead', 'deadly', 'deadpan', 'deafening', 'dear', 'debatable', 'debonair', 'decadent', 'decayed', 'decaying', 'deceitful', 'deceivable', 'deceiving', 'decent', 'decentralized', 'deceptive', 'decimated', 'decipherable', 'decisive', 'declining', 'decorative', 'decorous', 'decreasing', 'decrepit', 'dedicated', 'deep', 'deepening', 'defeated', 'defective', 'defendable', 'defenseless', 'defensible', 'defensive', 'defiant', 'deficient', 'definable', 'definitive', 'deformed', 'dehydrated', 'dejected', 'delectable', 'deliberate', 'deliberative', 'delicate', 'delicious', 'delighted', 'delightful', 'delinquent', 'delirious', 'deliverable', 'deluded', 'demanding', 'demented', 'democratic', 'demonic', 'demonstrative', 'demure', 'deniable', 'dense', 'dependable', 'dependent', 'deplorable', 'deploring', 'depraved', 'depressed', 'depressing', 'depressive', 'deprived', 'deranged', 'derivative', 'derogative', 'derogatory', 'descriptive', 'deserted', 'designer', 'desirable', 'desirous', 'desolate', 'despairing', 'desperate', 'despicable', 'despised', 'despondent', 'destroyed', 'destructive', 'detachable', 'detached', 'detailed', 'detectable', 'determined', 'detestable', 'detrimental', 'devastated', 'devastating', 'devious', 'devoted', 'devout', 'dexterous', 'diabolical', 'diagonal', 'didactic', 'different', 'difficult', 'diffuse', 'digestive', 'digital', 'dignified', 'digressive', 'dilapidated', 'diligent', 'dim', 'diminishing', 'diminutive', 'dingy', 'diplomatic', 'dire', 'direct', 'direful', 'dirty', 'disabled', 'disadvantaged', 'disadvantageous', 'disaffected', 'disagreeable', 'disappearing', 'disappointed', 'disappointing', 'disapproving', 'disarming', 'disastrous', 'discarded', 'discernable', 'disciplined', 'disconnected', 'discontented', 'discordant', 'discouraged', 'discouraging', 'discourteous', 'discredited', 'discreet', 'discriminating', 'discriminatory', 'discussable', 'disdainful', 'diseased', 'disenchanted', 'disgraceful', 'disgruntled', 'disgusted', 'disgusting', 'disheartened', 'disheartening', 'dishonest', 'dishonorable', 'disillusioned', 'disinclined', 'disingenuous', 'disinterested', 'disjointed', 'dislikeable', 'disliked', 'disloyal', 'dismal', 'dismissive', 'disobedient', 'disorderly', 'disorganized', 'disparaging', 'disparate', 'dispassionate', 'dispensable', 'displaced', 'displeased', 'displeasing', 'disposable', 'disproportionate', 'disproved', 'disputable', 'disputatious', 'disputed', 'disreputable', 'disrespectful', 'disruptive', 'dissatisfied', 'dissimilar', 'dissolvable', 'dissolving', 'dissonant', 'dissuasive', 'distant', 'distasteful', 'distinct', 'distinctive', 'distinguished', 'distracted', 'distracting', 'distraught', 'distressed', 'distressing', 'distrustful', 'disturbed', 'disturbing', 'divergent', 'diverging', 'diverse', 'diversified', 'divided', 'divine', 'divisive', 'dizzy', 'dizzying', 'doable', 'documentary', 'dogged', 'doggish', 'dogmatic', 'doleful', 'dollish', 'domed', 'domestic', 'dominant', 'domineering', 'dorsal', 'doting', 'double', 'doubtful', 'doubting', 'dovish', 'dowdy', 'down', 'down-and-out', 'downhearted', 'downloadable', 'downtown', 'downward', 'dozing', 'drab', 'drained', 'dramatic', 'drastic', 'dreaded', 'dreadful', 'dreaming', 'dreamy', 'dreary', 'drenched', 'dress', 'dressy', 'dried', 'dripping', 'drivable', 'driven', 'droll', 'drooping', 'droopy', 'drowsy', 'drunk', 'dry', 'dual', 'dubious', 'due', 'dulcet', 'dull', 'duplicitous', 'durable', 'dusty', 'dutiful', 'dwarfish', 'dwindling', 'dynamic', 'dysfunctional', 'each', 'eager', 'early', 'earnest', 'ear-piercing', 'ear-splitting', 'earthshaking', 'earthy', 'east', 'eastern', 'easy', 'eatable', 'eccentric', 'echoing', 'ecological', 'economic', 'economical', 'economy', 'ecstatic', 'edgy', 'editable', 'educated', 'educational', 'eerie', 'effective', 'effervescent', 'efficacious', 'efficient', 'effortless', 'effusive', 'egalitarian', 'egocentric', 'egomaniacal', 'egotistical', 'eight', 'eighth', 'either', 'elaborate', 'elastic', 'elated', 'elderly', 'electric', 'electrical', 'electrifying', 'electronic', 'elegant', 'elementary', 'elevated', 'elfish', 'eligible', 'elite', 'eloquent', 'elusive', 'emaciated', 'embarrassed', 'embarrassing', 'embattled', 'embittered', 'emblematic', 'emboldened', 'embroiled', 'emergency', 'eminent', 'emotional', 'emotionless', 'empirical', 'empty', 'enamored', 'enchanted', 'enchanting', 'encouraged', 'encouraging', 'encrusted', 'endangered', 'endearing', 'endemic', 'endless', 'endurable', 'enduring', 'energetic', 'energizing', 'enforceable', 'engaging', 'engrossing', 'enhanced', 'enigmatic', 'enjoyable', 'enlarged', 'enlightened', 'enormous', 'enough', 'enraged', 'ensuing', 'enterprising', 'entertained', 'entertaining', 'enthralled', 'enthused', 'enthusiastic', 'enticing', 'entire', 'entranced', 'entrepreneurial', 'enumerable', 'enviable', 'envious', 'environmental', 'episodic', 'equable', 'equal', 'equidistant', 'equitable', 'equivalent', 'erasable', 'erect', 'eroding', 'errant', 'erratic', 'erroneous', 'eruptive', 'escalating', 'esoteric', 'essential', 'established', 'estimated', 'estranged', 'eternal', 'ethereal', 'ethical', 'euphemistic', 'euphoric', 'evasive', 'even', 'evenhanded', 'evening', 'eventful', 'eventual', 'everlasting', 'every', 'evil', 'evocative', 'exacerbating', 'exact', 'exacting', 'exaggerated', 'exalted', 'exasperated', 'exasperating', 'excellent', 'exceptional', 'excessive', 'exchangeable', 'excitable', 'excited', 'exciting', 'exclusive', 'excruciating', 'excusable', 'executable', 'exemplary', 'exhausted', 'exhausting', 'exhaustive', 'exhilarated', 'exhilarating', 'existing', 'exotic', 'expandable', 'expanded', 'expanding', 'expansive', 'expectant', 'expected', 'expedient', 'expeditious', 'expendable', 'expensive', 'experimental', 'expert', 'expired', 'expiring', 'explainable', 'explicit', 'exploding', 'exploitative', 'exploited', 'explosive', 'exponential', 'exposed', 'express', 'expressionistic', 'expressionless', 'expressive', 'exquisite', 'extemporaneous', 'extendable', 'extended', 'extension', 'extensive', 'exterior', 'external', 'extra', 'extra-large', 'extraneous', 'extraordinary', 'extra-small', 'extravagant', 'extreme', 'exuberant', 'eye-popping', 'fabled', 'fabulous', 'facetious', 'facial', 'factitious', 'factual', 'faded', 'fading', 'failed', 'faint', 'fainthearted', 'fair', 'faithful', 'faithless', 'fallacious', 'false', 'falsified', 'faltering', 'familiar', 'famished', 'famous', 'fanatical', 'fanciful', 'fancy', 'fantastic', 'far', 'faraway', 'farcical', 'far-flung', 'farsighted', 'fascinated', 'fascinating', 'fascistic', 'fashionable', 'fast', 'fastest', 'fastidious', 'fast-moving', 'fat', 'fatal', 'fateful', 'fatherly', 'fathomable', 'fathomless', 'fatigued', 'faulty', 'favorable', 'favorite', 'fawning', 'feared', 'fearful', 'fearless', 'fearsome', 'feathered', 'feathery', 'feckless', 'federal', 'feeble', 'feebleminded', 'feeling', 'feigned', 'felonious', 'female', 'feminine', 'fermented', 'ferocious', 'fertile', 'fervent', 'fervid', 'festive', 'fetching', 'fetid', 'feudal', 'feverish', 'few,', 'fewer', 'fictional', 'fictitious', 'fidgeting', 'fidgety', 'fiendish', 'fierce', 'fiery', 'fifth', 'filmy', 'filtered', 'filthy', 'final', 'financial', 'fine', 'finicky', 'finite', 'fireproof', 'firm', 'first', 'fiscal', 'fishy', 'fit', 'fitted', 'fitting', 'five', 'fixable', 'fixed', 'flabby', 'flagrant', 'flaky', 'flamboyant', 'flaming', 'flammable', 'flashy', 'flat', 'flattened', 'flattered', 'flattering', 'flavored', 'flavorful', 'flavorless', 'flawed', 'flawless', 'fleeting', 'flexible', 'flickering', 'flimsy', 'flippant', 'flirtatious', 'floating', 'flooded', 'floppy', 'floral', 'flowering', 'flowery', 'fluent', 'fluffy', 'flushed', 'fluttering', 'flying', 'foamy', 'focused', 'foggy', 'folded', 'following', 'fond', 'foolhardy', 'foolish', 'forbidding', 'forceful', 'foreboding', 'foregoing', 'foreign', 'forensic', 'foreseeable', 'forged', 'forgetful', 'forgettable', 'forgivable', 'forgiving', 'forgotten', 'forked', 'formal', 'formative', 'former', 'formidable', 'formless', 'formulaic', 'forthright', 'fortuitous', 'fortunate', 'forward', 'foul', 'foul-smelling', 'four', 'fourth', 'foxy', 'fractional', 'fractious', 'fragile', 'fragmented', 'fragrant', 'frail', 'frank', 'frantic', 'fraternal', 'fraudulent', 'frayed', 'freakish', 'freaky', 'freckled', 'free', 'freezing', 'frequent', 'fresh', 'fretful', 'fried', 'friendly', 'frightened', 'frightening', 'frightful', 'frigid', 'frilly', 'frisky', 'frivolous', 'front', 'frosty', 'frothy', 'frowning', 'frozen', 'frugal', 'fruitful', 'fruitless', 'fruity', 'frumpy', 'frustrated', 'frustrating', 'fulfilled', 'fulfilling', 'full', 'fully-grown', 'fumbling', 'fuming', 'fun', 'functional', 'fundamental', 'fun-loving', 'funniest', 'funny', 'furious', 'furry', 'furthest', 'furtive', 'fussy', 'futile', 'future', 'futuristic', 'fuzzy', 'gabby', 'gainful', 'gallant', 'galling', 'game', 'gangly', 'garbled', 'gargantuan', 'garish', 'garrulous', 'gasping', 'gaudy', 'gaunt', 'gauzy', 'gawky', 'general', 'generative', 'generic', 'generous', 'genial', 'gentle', 'genuine', 'geographic', 'geologic', 'geometric', 'geriatric', 'ghastly', 'ghostly', 'ghoulish', 'giant', 'giddy', 'gifted', 'gigantic', 'giggling', 'gilded', 'giving', 'glad', 'glamorous', 'glaring', 'glass', 'glassy', 'gleaming', 'glib', 'glistening', 'glittering', 'global', 'globular', 'gloomy', 'glorious', 'glossy', 'glowing', 'gluey', 'glum', 'gluttonous', 'gnarly', 'gold', 'golden', 'good', 'good-looking', 'good-natured', 'gooey', 'goofy', 'gorgeous', 'graceful', 'gracious', 'gradual', 'grainy', 'grand', 'grandiose', 'graphic', 'grateful', 'gratified', 'gratifying', 'grating', 'gratis', 'gratuitous', 'grave', 'gray', 'greasy', 'great', 'greatest', 'greedy', 'green', 'gregarious', 'grey', 'grieving', 'grim', 'grimacing', 'grimy', 'grinding', 'grinning', 'gripping', 'gritty', 'grizzled', 'groaning', 'groggy', 'groomed', 'groovy', 'gross', 'grotesque', 'grouchy', 'growling', 'grown-up', 'grubby', 'grueling', 'gruesome', 'gruff', 'grumbling', 'grumpy', 'guaranteed', 'guarded', 'guiltless', 'guilt-ridden', 'guilty', 'gullible', 'gurgling', 'gushing', 'gushy', 'gusty', 'gutsy', 'habitable', 'habitual', 'haggard', 'hairless', 'hairy', 'half', 'halfhearted', 'hallowed', 'halting', 'handsome', 'handy', 'hanging', 'haphazard', 'hapless', 'happy', 'hard', 'hard-to-find', 'hardworking', 'hardy', 'harebrained', 'harmful', 'harmless', 'harmonic', 'harmonious', 'harried', 'harsh', 'hasty', 'hated', 'hateful', 'haughty', 'haunting', 'hawkish', 'hazardous', 'hazy', 'head', 'heady', 'healthy', 'heartbreaking', 'heartbroken', 'heartless', 'heartrending', 'hearty', 'heated', 'heavenly', 'heavy', 'hectic', 'hefty', 'heinous', 'helpful', 'helpless', 'her', 'heroic', 'hesitant', 'hideous', 'high', 'highest', 'highfalutin', 'high-functioning', 'high-maintenance', 'high-pitched', 'high-risk', 'hilarious', 'his', 'hissing', 'historical', 'hoarse', 'hoggish', 'holiday', 'holistic', 'hollow', 'home', 'homeless', 'homely', 'homeopathic', 'homey', 'homogeneous', 'honest', 'honking', 'honorable', 'hopeful', 'hopeless', 'horizontal', 'hormonal', 'horned', 'horrendous', 'horrible', 'horrid', 'horrific', 'horrified', 'horrifying', 'hospitable', 'hostile', 'hot', 'hot pink', 'hot-blooded', 'hotheaded', 'hot-shot', 'hot-tempered', 'hour-long', 'house', 'howling', 'huffy', 'huge', 'huggable', 'hulking', 'human', 'humanitarian', 'humanlike', 'humble', 'humdrum', 'humid', 'humiliated', 'humiliating', 'humming', 'humongous', 'humorless', 'humorous', 'hungry', 'hurried', 'hurt', 'hurtful', 'hushed', 'husky', 'hydraulic', 'hydrothermal', 'hygienic', 'hyper-active', 'hyperbolic', 'hypercritical', 'hyperirritable', 'hypersensitive', 'hypertensive', 'hypnotic', 'hypnotizable', 'hypothetical', 'hysterical', 'icky', 'iconoclastic', 'icy', 'icy-cold', 'ideal', 'idealistic', 'identical', 'identifiable', 'idiosyncratic', 'idiotic', 'idyllic', 'ignorable', 'ill', 'illegal', 'illegible', 'illegitimate', 'ill-equipped', 'ill-fated', 'ill-humored', 'illicit', 'ill-informed', 'illogical', 'illuminating', 'illusive', 'illustrious', 'imaginable', 'imaginary', 'imaginative', 'imitative', 'immaculate', 'immanent', 'immature', 'immeasurable', 'immediate', 'immense', 'immensurable', 'imminent', 'immobile', 'immodest', 'immoral', 'immortal', 'immovable', 'impartial', 'impassable', 'impassioned', 'impatient', 'impeccable', 'impenetrable', 'imperative', 'imperceptible', 'imperceptive', 'imperfect', 'imperial', 'imperialistic', 'impermeable', 'impersonal', 'impertinent', 'impervious', 'impetuous', 'impish', 'implausible', 'implicit', 'implosive', 'impolite', 'imponderable', 'important', 'imported', 'imposing', 'impossible', 'impoverished', 'impractical', 'imprecise', 'impressionable', 'impressive', 'improbable', 'improper', 'improvable', 'improved', 'improving', 'imprudent', 'impulsive', 'impure', 'inaccessible', 'inaccurate', 'inactive', 'inadequate', 'inadmissible', 'inadvertent', 'inadvisable', 'inalienable', 'inalterable', 'inane', 'inanimate', 'inapplicable', 'inappropriate', 'inapt', 'inarguable', 'inarticulate', 'inartistic', 'inattentive', 'inaudible', 'inauspicious', 'incalculable', 'incandescent', 'incapable', 'incessant', 'incidental', 'inclusive', 'incoherent', 'incomparable', 'incompatible', 'incompetent', 'incomplete', 'incomprehensible', 'inconceivable', 'inconclusive', 'incongruent', 'incongruous', 'inconsequential', 'inconsiderable', 'inconsiderate', 'inconsistent', 'inconsolable', 'inconspicuous', 'incontrovertible', 'inconvenient', 'incorrect', 'incorrigible', 'incorruptible', 'increasing', 'incredible', 'incredulous', 'incremental', 'incurable', 'indecent', 'indecipherable', 'indecisive', 'indefensible', 'indefinable', 'indefinite', 'indelible', 'independent', 'indescribable', 'indestructible', 'indeterminable', 'indeterminate', 'indicative', 'indifferent', 'indigenous', 'indignant', 'indirect', 'indiscreet', 'indiscriminate', 'indispensable', 'indisputable', 'indistinct', 'individual', 'individualistic', 'indivisible', 'indomitable', 'inductive', 'indulgent', 'industrial', 'industrious', 'ineffective', 'ineffectual', 'inefficient', 'inelegant', 'ineloquent', 'inequitable', 'inert', 'inescapable', 'inevitable', 'inexact', 'inexcusable', 'inexhaustible', 'inexpedient', 'inexpensive', 'inexplicable', 'inexpressible', 'inexpressive', 'inextricable', 'infallible', 'infamous', 'infantile', 'infatuated', 'infected', 'infectious', 'inferable', 'inferior', 'infernal', 'infinite', 'infinitesimal', 'inflamed', 'inflammable', 'inflammatory', 'inflatable', 'inflated', 'inflexible', 'influential', 'informal', 'informative', 'informed', 'infrequent', 'infuriated', 'infuriating', 'ingenious', 'ingenuous', 'inglorious', 'ingratiating', 'inhabitable', 'inharmonious', 'inherent', 'inhibited', 'inhospitable', 'inhuman', 'inhumane', 'initial', 'injudicious', 'injured', 'injurious', 'innate', 'inner', 'innocent', 'innocuous', 'innovative', 'innumerable', 'inoffensive', 'inoperable', 'inoperative', 'inopportune', 'inordinate', 'inorganic', 'inquiring', 'inquisitive', 'insatiable', 'inscrutable', 'insecure', 'insensible', 'insensitive', 'inseparable', 'inside', 'insidious', 'insightful', 'insignificant', 'insincere', 'insipid', 'insistent', 'insolent', 'inspirational', 'inspired', 'inspiring', 'instant', 'instantaneous', 'instinctive', 'instinctual', 'institutional', 'instructive', 'instrumental', 'insubordinate', 'insufferable', 'insufficient', 'insulted', 'insulting', 'insurable', 'insurmountable', 'intangible', 'integral', 'intellectual', 'intelligent', 'intelligible', 'intended', 'intense', 'intensive', 'intentional', 'interactive', 'interchangeable', 'interdepartmental', 'interdependent', 'interested', 'interesting', 'interior', 'intermediate', 'intermittent', 'internal', 'international', 'interpersonal', 'interracial', 'intestinal', 'intimate', 'intimidating', 'intolerable', 'intolerant', 'intravenous', 'intrepid', 'intricate', 'intrigued', 'intriguing', 'intrinsic', 'introductory', 'introspective', 'introverted', 'intrusive', 'intuitive', 'invalid', 'invaluable', 'invasive', 'inventive', 'invigorating', 'invincible', 'invisible', 'invited', 'inviting', 'involuntary', 'involved', 'inward', 'irascible', 'irate', 'iridescent', 'irksome', 'iron', 'iron-fisted', 'ironic', 'irrational', 'irreconcilable', 'irrefutable', 'irregular', 'irrelative', 'irrelevant', 'irremovable', 'irreparable', 'irreplaceable', 'irrepressible', 'irresistible', 'irresponsible', 'irretrievably', 'irreverent', 'irreversible', 'irrevocable', 'irritable', 'irritated', 'irritating', 'isolated', 'itchy', 'its', 'itty-bitty', 'jabbering', 'jaded', 'jagged', 'jarring', 'jaundiced', 'jazzy', 'jealous', 'jeering', 'jerky', 'jiggling', 'jittery', 'jobless', 'jocular', 'joint', 'jolly', 'jovial', 'joyful', 'joyless', 'joyous', 'jubilant', 'judgmental', 'judicious', 'juicy', 'jumbled', 'jumpy', 'junior', 'just', 'justifiable', 'juvenile', 'kaput', 'keen', 'key', 'kind', 'kindhearted', 'kindly', 'kinesthetic', 'kingly', 'kitchen', 'knavish', 'knightly', 'knobbed', 'knobby', 'knotty', 'knowable', 'knowing', 'knowledgeable', 'known', 'labored', 'laborious', 'lackadaisical', 'lacking', 'lamentable', 'languid', 'languishing', 'lanky', 'larcenous', 'large', 'larger', 'largest', 'lascivious', 'last', 'lasting', 'late', 'latent', 'later', 'lateral', 'latest', 'latter', 'laudable', 'laughable', 'laughing', 'lavish', 'lawful', 'lawless', 'lax', 'lazy', 'lead', 'leading', 'lean', 'learnable', 'learned', 'leased', 'least', 'leather', 'leathery', 'lecherous', 'leering', 'left', 'left-handed', 'legal', 'legendary', 'legible', 'legislative', 'legitimate', 'lengthy', 'lenient', 'less', 'lesser', 'lesser-known', 'less-qualified', 'lethal', 'lethargic', 'level', 'liable', 'libelous', 'liberal', 'licensed', 'life', 'lifeless', 'lifelike', 'lifelong', 'light', 'light-blue', 'lighthearted', 'likable', 'likeable', 'likely', 'like-minded', 'lily-livered', 'limber', 'limited', 'limitless', 'limp', 'limping', 'linear', 'lined', 'lingering', 'linguistic', 'liquid', 'listless', 'literal', 'literary', 'literate', 'lithe', 'lithographic', 'litigious', 'little', 'livable', 'live', 'lively', 'livid', 'living', 'loathsome', 'local', 'locatable', 'locked', 'lofty', 'logarithmic', 'logical', 'logistic', 'lonely', 'long', 'longer', 'longest', 'longing', 'long-term', 'long-winded', 'loose', 'lopsided', 'loquacious', 'lordly', 'lost', 'loud', 'lousy', 'loutish', 'lovable', 'loveable', 'lovely', 'loving', 'low', 'low-calorie', 'low-carb', 'lower', 'low-fat', 'lowly', 'low-maintenance', 'low-ranking', 'low-risk', 'loyal', 'lucent', 'lucid', 'lucky', 'lucrative', 'ludicrous', 'lukewarm', 'lulling', 'luminescent', 'luminous', 'lumpy', 'lurid', 'luscious', 'lush', 'lustrous', 'luxurious', 'lying', 'lyrical', 'macabre', 'Machiavellian', 'macho', 'mad', 'maddening', 'magenta', 'magic', 'magical', 'magnanimous', 'magnetic', 'magnificent', 'maiden', 'main', 'maintainable', 'majestic', 'major', 'makeable', 'makeshift', 'maladjusted', 'male', 'malevolent', 'malicious', 'malignant', 'malleable', 'mammoth', 'manageable', 'managerial', 'mandatory', 'maneuverable', 'mangy', 'maniacal', 'manic', 'manicured', 'manipulative', 'man-made', 'manual', 'many,', 'marbled', 'marginal', 'marked', 'marketable', 'married', 'marvelous', 'masked', 'massive', 'master', 'masterful', 'matchless', 'material', 'materialistic', 'maternal', 'mathematical', 'matronly', 'matted', 'mature', 'maximum', 'meager', 'mean', 'meandering', 'meaningful', 'meaningless', 'mean-spirited', 'measly', 'measurable', 'meat-eating', 'meaty', 'mechanical', 'medical', 'medicinal', 'meditative', 'medium', 'medium-rare', 'meek', 'melancholy', 'mellow', 'melodic', 'melodious', 'melodramatic', 'melted', 'memorable', 'menacing', 'menial', 'mental', 'merciful', 'merciless', 'mercurial', 'mere', 'merry', 'messy', 'metabolic', 'metallic', 'metaphoric', 'meteoric', 'meticulous', 'microscopic', 'microwaveable', 'middle', 'middle-class', 'midweek', 'mighty', 'mild', 'militant', 'militaristic', 'military', 'milky', 'mincing', 'mind-bending', 'mindful', 'mindless', 'mini', 'miniature', 'minimal', 'minimum', 'minor', 'minute', 'miraculous', 'mirthful', 'miscellaneous', 'mischievous', 'miscreant', 'miserable', 'miserly', 'misguided', 'misleading', 'mission', 'mistaken', 'mistrustful', 'mistrusting', 'misty', 'mixed', 'mnemonic', 'moaning', 'mobile', 'mocking', 'moderate', 'modern', 'modest', 'modified', 'modular', 'moist', 'moldy', 'momentary', 'momentous', 'monetary', 'money-grubbing', 'monopolistic', 'monosyllabic', 'monotone', 'monotonous', 'monstrous', 'monumental', 'moody', 'moral', 'moralistic', 'morbid', 'mordant', 'more', 'moronic', 'morose', 'mortal', 'mortified', 'most', 'mother', 'motherly', 'motionless', 'motivated', 'motivating', 'motivational', 'motor', 'mountain', 'mountainous', 'mournful', 'mouthwatering', 'movable', 'moved', 'moving', 'much', 'muddled', 'muddy', 'muffled', 'muggy', 'multicultural', 'multifaceted', 'multipurpose', 'multitalented', 'mumbled', 'mundane', 'municipal', 'murky', 'muscular', 'mushy', 'musical', 'musky', 'musty', 'mutative', 'mute', 'muted', 'mutinous', 'muttering', 'mutual', 'my', 'myopic', 'mysterious', 'mystic', 'mystical', 'mystified', 'mystifying', 'mythical', 'naive', 'nameless', 'narcissistic', 'narrow', 'narrow-minded', 'nasal', 'nasty', 'national', 'native', 'natural', 'naughty', 'nauseating', 'nauseous', 'nautical', 'navigable', 'navy-blue', 'near', 'nearby', 'nearest', 'nearsighted', 'neat', 'nebulous', 'necessary', 'needless', 'nefarious', 'negative', 'neglected', 'neglectful', 'negligent', 'negligible', 'negotiable', 'neighborly', 'neither', 'nerve-racking', 'nervous', 'neurological', 'neurotic', 'neutral', 'new', 'newest', 'next', 'next-door', 'nice', 'nifty', 'nightmarish', 'nimble', 'nine', 'ninth', 'nippy', 'no', 'noble', 'nocturnal', 'noiseless', 'noisy', 'nominal', 'nonabrasive', 'nonaggressive', 'nonchalant', 'noncommittal', 'noncompetitive', 'nonconsecutive', 'nondescript', 'nondestructive', 'nonexclusive', 'nonnegotiable', 'nonproductive', 'nonrefundable', 'nonrenewable', 'nonresponsive', 'nonrestrictive', 'nonreturnable', 'nonsensical', 'nonspecific', 'nonstop', 'nontransferable', 'nonverbal', 'nonviolent', 'normal', 'north', 'northeast', 'northerly', 'northwest', 'nostalgic', 'nosy', 'notable', 'noticeable', 'notorious', 'novel', 'noxious', 'null', 'numb', 'numberless', 'numbing', 'numerable', 'numeric', 'numerous', 'nutritional', 'nutritious', 'nutty', 'oafish', 'obedient', 'obeisant', 'objectionable', 'objective', 'obligatory', 'obliging', 'oblique', 'oblivious', 'oblong', 'obnoxious', 'obscene', 'obscure', 'observable', 'observant', 'obsessive', 'obsolete', 'obstinate', 'obstructive', 'obtainable', 'obtrusive', 'obtuse', 'obvious', 'occasional', 'occupational', 'occupied', 'oceanic', 'odd', 'odd-looking', 'odiferous', 'odious', 'odorless', 'odorous', 'offbeat', 'offensive', 'offhanded', 'official', 'officious', 'oily', 'OK', 'okay', 'old', 'older', 'oldest', 'old-fashioned', 'ominous', 'omniscient', 'omnivorous', 'one', 'one-hour', 'onerous', 'one-sided', 'only', 'opaque', 'open', 'opened', 'openhanded', 'openhearted', 'opening', 'open-minded', 'operable', 'operatic', 'operational', 'operative', 'opinionated', 'opportune', 'opportunistic', 'opposable', 'opposed', 'opposing', 'opposite', 'oppressive', 'optimal', 'optimistic', 'optional', 'opulent', 'oral', 'orange', 'ordinary', 'organic', 'organizational', 'original', 'ornamental', 'ornate', 'ornery', 'orphaned', 'orthopedic', 'ossified', 'ostentatious', 'other', 'otherwise', 'our', 'outer', 'outermost', 'outgoing', 'outlandish', 'outraged', 'outrageous', 'outside', 'outspoken', 'outstanding', 'outward', 'oval', 'overactive', 'overaggressive', 'overall', 'overambitious', 'overassertive', 'overbearing', 'overcast', 'overcautious', 'overconfident', 'overcritical', 'overcrowded', 'overemotional', 'overenthusiastic', 'overjoyed', 'overoptimistic', 'overpowering', 'overpriced', 'overprotective', 'overqualified', 'overrated', 'oversensitive', 'oversized', 'overt', 'overwhelmed', 'overwhelming', 'overworked', 'overwrought', 'overzealous', 'own', 'oxymoronic', 'padded', 'painful', 'painless', 'painstaking', 'palatable', 'palatial', 'pale', 'pallid', 'palpable', 'paltry', 'pampered', 'panicky', 'panoramic', 'paradoxical', 'parallel', 'paranormal', 'parasitic', 'parched', 'pardonable', 'parental', 'parenthetic', 'parking', 'parsimonious', 'partial', 'particular', 'partisan', 'part-time', 'party', 'passing', 'passionate', 'passive', 'past', 'pastoral', 'patched', 'patchy', 'patented', 'paternal', 'paternalistic', 'pathetic', 'pathological', 'patient', 'patriotic', 'patronizing', 'patterned', 'payable', 'peaceable', 'peaceful', 'peculiar', 'pedantic', 'pedestrian', 'peerless', 'peeved', 'peevish', 'penetrable', 'penetrating', 'pensive', 'peppery', 'perceivable', 'perceptible', 'perceptive', 'perceptual', 'peremptory', 'perennial', 'perfect', 'perfumed', 'perilous', 'period', 'periodic', 'peripheral', 'perishable', 'perky', 'permanent', 'permeable', 'permissible', 'permissive', 'pernicious', 'perpendicular', 'perpetual', 'perplexed', 'perplexing', 'persevering', 'persistent', 'personable', 'personal', 'persuasive', 'pert', 'pertinent', 'perturbed', 'perturbing', 'pervasive', 'pessimistic', 'petite', 'pettish', 'petty', 'petulant', 'pharmaceutical', 'phenomenal', 'philanthropic', 'philosophical', 'phobic', 'phonemic', 'phonetic', 'phosphorescent', 'photographic', 'physical', 'physiological', 'picturesque', 'piercing', 'pigheaded', 'pink', 'pious', 'piquant', 'pitch-dark', 'pitch-perfect', 'piteous', 'pithy', 'pitiful', 'pitiless', 'pivotal', 'placid', 'plaid', 'plain', 'plane', 'planned', 'plastic', 'platonic', 'plausible', 'playful', 'pleading', 'pleasant', 'pleased', 'pleasing', 'pleasurable', 'plentiful', 'pliable', 'plodding', 'plopping', 'plucky', 'plump', 'pluralistic', 'plus', 'plush', 'pneumatic', 'poetic', 'poignant', 'pointless', 'poised', 'poisonous', 'polished', 'polite', 'political', 'polka-dotted', 'polluted', 'polyunsaturated', 'pompous', 'ponderous', 'poor', 'poorer', 'poorest', 'popping', 'popular', 'populous', 'porous', 'portable', 'portly', 'positive', 'possessive', 'possible', 'post hoc', 'posthumous', 'postoperative', 'potable', 'potent', 'potential', 'powdery', 'powerful', 'powerless', 'practical', 'pragmatic', 'praiseworthy', 'precarious', 'precious', 'precipitous', 'precise', 'precocious', 'preconceived', 'predicative', 'predictable', 'predisposed', 'predominant', 'preeminent', 'preemptive', 'prefabricated', 'preferable', 'preferential', 'pregnant', 'prehistoric', 'prejudiced', 'prejudicial', 'preliminary', 'premature', 'premeditated', 'premium', 'prenatal', 'preoccupied', 'preoperative', 'preparative', 'prepared', 'preposterous', 'prescriptive', 'present', 'presentable', 'presidential', 'pressing', 'pressurized', 'prestigious', 'presumable', 'presumptive', 'presumptuous', 'pretend', 'pretentious', 'pretty', 'prevalent', 'preventable', 'preventative', 'preventive', 'previous', 'priceless', 'pricey', 'prickly', 'prim', 'primary', 'primitive', 'primordial', 'princely', 'principal', 'principled', 'prior', 'prissy', 'pristine', 'private', 'prize', 'prized', 'proactive', 'probabilistic', 'probable', 'problematic', 'procedural', 'prodigious', 'productive', 'profane', 'professed', 'professional', 'professorial', 'proficient', 'profitable', 'profound', 'profuse', 'programmable', 'progressive', 'prohibitive', 'prolific', 'prominent', 'promised', 'promising', 'prompt', 'pronounceable', 'pronounced', 'proof', 'proper', 'prophetic', 'proportional', 'proportionate', 'proportioned', 'prospective', 'prosperous', 'protective', 'prototypical', 'proud', 'proverbial', 'provisional', 'provocative', 'provoking', 'proximal', 'proximate', 'prudent', 'prudential', 'prying', 'psychedelic', 'psychiatric', 'public', 'puckish', 'puffy', 'pugnacious', 'pumped', 'punctual', 'pungent', 'punishable', 'punitive', 'puny', 'pure', 'purified', 'puritanical', 'purple', 'purported', 'purposeful', 'purposeless', 'purring', 'pushy', 'pusillanimous', 'putrid', 'puzzled', 'puzzling', 'pyrotechnic', 'quackish', 'quacky', 'quaint', 'qualified', 'qualitative', 'quality', 'quantifiable', 'quantitative', 'quarrelsome', 'queasy', 'queenly', 'querulous', 'questionable', 'quick', 'quick-acting', 'quick-drying', 'quickest', 'quick-minded', 'quick-paced', 'quick-tempered', 'quick-thinking', 'quick-witted', 'quiet', 'quintessential', 'quirky', 'quivering', 'quizzical', 'quotable', 'rabid', 'racial', 'radiant', 'radical', 'radioactive', 'ragged', 'raging', 'rainbow colored', 'rainy', 'rakish', 'rambling', 'rambunctious', 'rampageous', 'rampant', 'rancid', 'rancorous', 'random', 'rank', 'rapid', 'rapid-fire', 'rapturous', 'rare', 'rascally', 'rash', 'rasping', 'raspy', 'rational', 'ratty', 'ravenous', 'raving', 'ravishing', 'raw', 'razor-edged', 'reactive', 'ready', 'real', 'realistic', 'reasonable', 'reassured', 'reassuring', 'rebel', 'rebellious', 'receding', 'recent', 'receptive', 'recessive', 'rechargeable', 'reciprocal', 'reckless', 'reclusive', 'recognizable', 'recognized', 'rectangular', 'rectifiable', 'recurrent', 'recyclable', 'red', 'red-blooded', 'reddish', 'redeemable', 'redolent', 'redundant', 'referential', 'refillable', 'reflective', 'refractive', 'refreshing', 'refundable', 'refurbished', 'refutable', 'regal', 'regional', 'regretful', 'regrettable', 'regular', 'reigning', 'relatable', 'relative', 'relaxed', 'relaxing', 'relentless', 'relevant', 'reliable', 'relieved', 'religious', 'reluctant', 'remaining', 'remarkable', 'remedial', 'reminiscent', 'remorseful', 'remorseless', 'remote', 'removable', 'renegotiable', 'renewable', 'rented', 'repairable', 'repaired', 'repeatable', 'repeated', 'repentant', 'repetitious', 'repetitive', 'replaceable', 'replicable', 'reported', 'reprehensible', 'representative', 'repressive', 'reproachful', 'reproductive', 'republican', 'repugnant', 'repulsive', 'reputable', 'reputed', 'rescued', 'resealable', 'resentful', 'reserved', 'resident', 'residential', 'residual', 'resilient', 'resolute', 'resolvable', 'resonant', 'resounding', 'resourceful', 'respectable', 'respectful', 'respective', 'responsible', 'responsive', 'rested', 'restful', 'restless', 'restored', 'restrained', 'restrictive', 'retired', 'retroactive', 'retrogressive', 'retrospective', 'reusable', 'revamped', 'revealing', 'revengeful', 'reverent', 'reverential', 'reverse', 'reversible', 'reviewable', 'reviled', 'revisable', 'revised', 'revocable', 'revolting', 'revolutionary', 'rewarding', 'rhetorical', 'rhythmic', 'rich', 'richer', 'richest', 'ridiculing', 'ridiculous', 'right', 'righteous', 'rightful', 'right-handed', 'rigid', 'rigorous', 'ringing', 'riotous', 'ripe', 'rippling', 'risky', 'ritualistic', 'ritzy', 'riveting', 'roaring', 'roasted', 'robotic', 'robust', 'rocketing', 'roguish', 'romantic', 'roomy', 'rosy', 'rotating', 'rotten', 'rotting', 'rotund', 'rough', 'round', 'roundtable', 'rousing', 'routine', 'rowdy', 'royal', 'ruddy', 'rude', 'rudimentary', 'rueful', 'rugged', 'ruined', 'ruinous', 'rumbling', 'rumpled', 'ruptured', 'rural', 'rusted', 'rustic', 'rustling', 'rusty', 'ruthless', 'rutted', 'saccharin', 'sacred', 'sacrificial', 'sacrilegious', 'sad', 'saddened', 'safe', 'saintly', 'salacious', 'salient', 'salt', 'salted', 'salty', 'salvageable', 'salvaged', 'same', 'sanctimonious', 'sandy', 'sane', 'sanguine', 'sanitary', 'sappy', 'sarcastic', 'sardonic', 'sassy', 'satin', 'satiny', 'satiric', 'satirical', 'satisfactory', 'satisfied', 'satisfying', 'saucy', 'savage', 'savory', 'savvy', 'scalding', 'scaly', 'scandalous', 'scant', 'scanty', 'scarce', 'scared', 'scarred', 'scary', 'scathing', 'scattered', 'scenic', 'scented', 'scheduled', 'schematic', 'scholarly', 'scholastic', 'scientific', 'scintillating', 'scorching', 'scornful', 'scrabbled', 'scraggly', 'scrappy', 'scratched', 'scratchy', 'scrawny', 'screaming', 'screeching', 'scribbled', 'scriptural', 'scruffy', 'scrumptious', 'scrupulous', 'sculpted', 'sculptural', 'scummy', 'sea', 'sealed', 'seamless', 'searching', 'searing', 'seasick', 'seasonable', 'seasonal', 'secluded', 'second', 'secondary', 'second-hand', 'secret', 'secretive', 'secular', 'secure', 'secured', 'sedate', 'seditious', 'seductive', 'seedy', 'seeming', 'seemly', 'seething', 'seismic', 'select', 'selected', 'selective', 'self-absorbed', 'self-aggrandizing', 'self-assured', 'self-centered', 'self-confident', 'self-directed', 'self-disciplined', 'self-effacing', 'self-indulgent', 'self-interested', 'selfish', 'selfless', 'self-reliant', 'self-respect', 'self-satisfied', 'sellable', 'semiconscious', 'semiofficial', 'semiprecious', 'semiprofessional', 'senior', 'sensational', 'senseless', 'sensible', 'sensitive', 'sensual', 'sensuous', 'sentimental', 'separate', 'sequential', 'serendipitous', 'serene', 'serial', 'serious', 'serrated', 'serviceable', 'seven', 'seventh', 'several', 'severe', 'shabbiest', 'shabby', 'shaded', 'shadowed', 'shadowy', 'shady', 'shaggy', 'shaky', 'shallow', 'shamefaced', 'shameful', 'shameless', 'shapeless', 'shapely', 'sharp', 'sharpened', 'shattered', 'shattering', 'sheepish', 'sheer', 'sheltered', 'shifty', 'shimmering', 'shining', 'shiny', 'shivering', 'shivery', 'shocked', 'shocking', 'shoddy', 'short', 'short-lived', 'shortsighted', 'short-tempered', 'short-term', 'showy', 'shrewd', 'shrieking', 'shrill', 'shut', 'shy', 'sick', 'sickened', 'sickening', 'sickly', 'side-splitting', 'signed', 'significant', 'silent', 'silky', 'silly', 'silver', 'silver-tongued', 'simian', 'similar', 'simple', 'simpleminded', 'simplified', 'simplistic', 'simultaneous', 'sincere', 'sinful', 'single', 'single-minded', 'singular', 'sinister', 'sinuous', 'sisterly', 'six', 'sixth', 'sizable', 'sizzling', 'skeptical', 'sketchy', 'skilled', 'skillful', 'skimpy', 'skin-deep', 'skinny', 'skittish', 'sky-blue', 'slanderous', 'slanted', 'slanting', 'sleek', 'sleeping', 'sleepless', 'sleepy', 'slender', 'slick', 'slight', 'slim', 'slimy', 'slippery', 'sloped', 'sloping', 'sloppy', 'slothful', 'slow-moving', 'sluggish', 'slushy', 'sly', 'small', 'smaller', 'smallest', 'small-minded', 'small-scale', 'small-time', 'small-town', 'smarmy', 'smart', 'smarter', 'smartest', 'smashing', 'smeared', 'smelly', 'smiling', 'smoggy', 'smoked', 'smoky', 'smooth', 'smothering', 'smudged', 'smug', 'snapping', 'snappish', 'snappy', 'snarling', 'sneaky', 'snide', 'snippy', 'snobbish', 'snoopy', 'snooty', 'snoring', 'snow-white', 'snug', 'snuggly', 'soaked', 'soaking', 'soaking wet', 'soaring', 'sober', 'sociable', 'social', 'socialist', 'sociological', 'soft', 'softhearted', 'soggy', 'solar', 'soldierly', 'sole', 'solemn', 'solicitous', 'solid', 'solitary', 'somatic', 'somber', 'some,', 'sonic', 'sonly', 'soothed', 'soothing', 'sophisticated', 'sordid', 'sore', 'sorrowful', 'sorry', 'soulful', 'soulless', 'soundless', 'sour', 'south', 'southeasterly', 'southern', 'southwestern', 'spacious', 'spare', 'sparing', 'sparkling', 'sparkly', 'sparse', 'spasmodic', 'spastic', 'spatial', 'spattered', 'special', 'specialist', 'specialized', 'specific', 'speckled', 'spectacular', 'spectral', 'speculative', 'speechless', 'speedy', 'spellbinding', 'spendthrift', 'spherical', 'spicy', 'spiffy', 'spiky', 'spinal', 'spineless', 'spiral', 'spiraled', 'spirited', 'spiritless', 'spiritual', 'spiteful', 'splashing', 'splashy', 'splattered', 'splendid', 'splintered', 'spoiled', 'spoken', 'spongy', 'spontaneous', 'spooky', 'sporadic', 'sporting', 'spotless', 'spotted', 'spotty', 'springy', 'sprite', 'spry', 'spurious', 'squalid', 'squandered', 'square', 'squashed', 'squashy', 'squatting', 'squawking', 'squealing', 'squeamish', 'squeezable', 'squiggly', 'squirming', 'squirrelly', 'stable', 'stackable', 'staggering', 'stagnant', 'stained', 'stale', 'stanch', 'standard', 'standing', 'standoffish', 'starched', 'star-crossed', 'stark', 'startled', 'startling', 'starving', 'stately', 'static', 'statistical', 'statuesque', 'status', 'statutory', 'staunch', 'steadfast', 'steady', 'stealth', 'steaming', 'steamy', 'steel', 'steely', 'steep', 'stereophonic', 'stereotyped', 'stereotypical', 'sterile', 'stern', 'sticky', 'stifled', 'stifling', 'stigmatic', 'still', 'stilled', 'stilted', 'stimulating', 'stinging', 'stingy', 'stinking', 'stinky', 'stirring', 'stock', 'stodgy', 'stoic', 'stony', 'stormy', 'stout', 'straggly', 'straightforward', 'stranded', 'strange', 'strategic', 'streaked', 'street', 'strenuous', 'stressful', 'stretchy', 'strict', 'strident', 'striking', 'stringent', 'striped', 'strong', 'stronger', 'strongest', 'structural', 'stubborn', 'stubby', 'stuck-up', 'studied', 'studious', 'stuffed', 'stuffy', 'stumbling', 'stunned', 'stunning', 'stupendous', 'sturdy', 'stuttering', 'stylish', 'stylistic', 'suave', 'subconscious', 'subdued', 'subject', 'subjective', 'sublime', 'subliminal', 'submissive', 'subordinate', 'subsequent', 'subservient', 'substantial', 'substantiated', 'substitute', 'subterranean', 'subtitled', 'subtle', 'subversive', 'successful', 'successive', 'succinct', 'succulent', 'such', 'sudden', 'suffering', 'sufficient', 'sugary', 'suggestive', 'suitable', 'sulky', 'sullen', 'sumptuous', 'sunny', 'super', 'superabundant', 'superb', 'supercilious', 'superficial', 'superhuman', 'superior', 'superlative', 'supernatural', 'supersensitive', 'supersonic', 'superstitious', 'supple', 'supportive', 'supposed', 'suppressive', 'supreme', 'sure', 'sure-footed', 'surgical', 'surly', 'surmountable', 'surprised', 'surprising', 'surrealistic', 'survivable', 'susceptible', 'suspected', 'suspicious', 'sustainable', 'swaggering', 'swanky', 'swaying', 'sweaty', 'sweeping', 'sweet', 'sweltering', 'swift', 'swimming', 'swinish', 'swishing', 'swollen', 'swooping', 'syllabic', 'syllogistic', 'symbiotic', 'symbolic', 'symmetrical', 'sympathetic', 'symptomatic', 'synergistic', 'synonymous', 'syntactic', 'synthetic', 'systematic', 'taboo', 'tacit', 'tacky', 'tactful', 'tactical', 'tactless', 'tactual', 'tainted', 'take-charge', 'talented', 'talkative', 'tall', 'taller', 'tallest', 'tame', 'tamed', 'tan', 'tangential', 'tangible', 'tangled', 'tangy', 'tanned', 'tantalizing', 'tapered', 'tardy', 'targeted', 'tarnished', 'tart', 'tasteful', 'tasteless', 'tasty', 'tattered', 'taunting', 'taut', 'taxing', 'teachable', 'tearful', 'tearing', 'teasing', 'technical', 'technological', 'tectonic', 'tedious', 'teenage', 'teensy', 'teeny', 'teeny-tiny', 'telegraphic', 'telekinetic', 'telepathic', 'telephonic', 'telescopic', 'telling', 'temperamental', 'temperate', 'tempestuous', 'temporary', 'tempted', 'tempting', 'ten', 'tenable', 'tenacious', 'tender', 'tenderhearted', 'ten-minute', 'tense', 'tentative', 'tenth', 'tenuous', 'tepid', 'terminal', 'terrestrial', 'terrible', 'terrific', 'terrified', 'terrifying', 'territorial', 'terse', 'tested', 'testy', 'tetchy', 'textual', 'textural', 'thankful', 'thankless', 'that', 'the', 'theatrical', 'their', 'thematic', 'theological', 'theoretical', 'therapeutic', 'thermal', 'these', 'thick', 'thievish', 'thin', 'thinkable', 'third', 'thirsty', 'this', 'thorny', 'thorough', 'those', 'thoughtful', 'thoughtless', 'thrashed', 'threatened', 'threatening', 'three', 'thriftless', 'thrifty', 'thrilled', 'thrilling', 'throbbing', 'thumping', 'thundering', 'thunderous', 'ticking', 'tickling', 'ticklish', 'tidal', 'tidy', 'tight', 'tightfisted', 'time', 'timeless', 'timely', 'timid', 'timorous', 'tiny', 'tipsy', 'tired', 'tireless', 'tiresome', 'tiring', 'tolerable', 'tolerant', 'tonal', 'tone-deaf', 'toneless', 'toothsome', 'toothy', 'top', 'topical', 'topographical', 'tormented', 'torpid', 'torrential', 'torrid', 'torturous', 'total', 'touched', 'touching', 'touchy', 'tough', 'towering', 'toxic', 'traditional', 'tragic', 'trainable', 'trained', 'training', 'traitorous', 'tranquil', 'transcendent', 'transcendental', 'transformational', 'transformative', 'transformed', 'transient', 'transitional', 'transitory', 'translucent', 'transparent', 'transplanted', 'trapped', 'trashed', 'trashy', 'traumatic', 'treacherous', 'treasonable', 'treasonous', 'treasured', 'treatable', 'tremendous', 'tremulous', 'trenchant', 'trendy', 'triangular', 'tribal', 'trick', 'tricky', 'trim', 'tripping', 'trite', 'triumphant', 'trivial', 'tropical', 'troubled', 'troublesome', 'troubling', 'truculent', 'true', 'trusted', 'trustful', 'trusting', 'trustworthy', 'trusty', 'truthful', 'trying', 'tumultuous', 'tuneful', 'tuneless', 'turbulent', 'twinkling', 'twinkly', 'twisted', 'twitchy', 'two', 'typical', 'tyrannical', 'tyrannous', 'ubiquitous', 'ugly', 'ultimate', 'ultraconservative', 'ultrasensitive', 'ultrasonic', 'ultraviolet', 'unabashed', 'unabated', 'unable', 'unacceptable', 'unaccompanied', 'unaccountable', 'unaccustomed', 'unacknowledged', 'unadorned', 'unadulterated', 'unadventurous', 'unadvised', 'unaffected', 'unaffordable', 'unafraid', 'unaggressive', 'unaided', 'unalienable', 'unalterable', 'unaltered', 'unambiguous', 'unanimous', 'unannounced', 'unanswerable', 'unanticipated', 'unapologetic', 'unappealing', 'unappetizing', 'unappreciative', 'unapproachable', 'unashamed', 'unassailable', 'unassertive', 'unassisted', 'unattached', 'unattainable', 'unattractive', 'unauthorized', 'unavailable', 'unavailing', 'unavoidable', 'unbalanced', 'unbearable', 'unbeatable', 'unbeaten', 'unbecoming', 'unbelievable', 'unbelieving', 'unbendable', 'unbending', 'unbiased', 'unblemished', 'unblinking', 'unblushing', 'unbounded', 'unbreakable', 'unbridled', 'uncanny', 'uncaring', 'unceasing', 'unceremonious', 'uncertain', 'unchangeable', 'unchanging', 'uncharacteristic', 'uncharitable', 'uncharted', 'uncivil', 'uncivilized', 'unclassified', 'unclean', 'uncluttered', 'uncomely', 'uncomfortable', 'uncommitted', 'uncommon', 'uncommunicative', 'uncomplaining', 'uncomprehending', 'uncompromising', 'unconcerned', 'unconditional', 'unconfirmed', 'unconquerable', 'unconscionable', 'unconscious', 'unconstitutional', 'unconstrained', 'unconstructive', 'uncontainable', 'uncontrollable', 'unconventional', 'unconvinced', 'unconvincing', 'uncooked', 'uncooperative', 'uncoordinated', 'uncouth', 'uncovered', 'uncreative', 'uncritical', 'undamaged', 'undated', 'undaunted', 'undeclared', 'undefeated', 'undefined', 'undemocratic', 'undeniable', 'undependable', 'underdeveloped', 'underfunded', 'underhanded', 'underprivileged', 'understandable', 'understanding', 'understated', 'understood', 'undeserved', 'undesirable', 'undetected', 'undeterred', 'undeveloped', 'undeviating', 'undifferentiated', 'undignified', 'undiminished', 'undiplomatic', 'undisciplined', 'undiscovered', 'undisguised', 'undisputed', 'undistinguished', 'undivided', 'undoubted', 'unearthly', 'uneasy', 'uneducated', 'unemotional', 'unemployed', 'unencumbered', 'unending', 'unendurable', 'unenforceable', 'unenthusiastic', 'unenviable', 'unequal', 'unequaled', 'unequivocal', 'unerring', 'uneven', 'uneventful', 'unexceptional', 'unexcited', 'unexpected', 'unexplainable', 'unexplored', 'unexpressive', 'unfailing', 'unfair', 'unfaithful', 'unfaltering', 'unfamiliar', 'unfashionable', 'unfathomable', 'unfavorable', 'unfeeling', 'unfettered', 'unfilled', 'unflagging', 'unflappable', 'unflattering', 'unflinching', 'unfocused', 'unforeseeable', 'unforgettable', 'unforgivable', 'unforgiving', 'unfortunate', 'unfriendly', 'unfulfilled', 'ungallant', 'ungenerous', 'ungentlemanly', 'unglamorous', 'ungraceful', 'ungracious', 'ungrateful', 'unguarded', 'unhandsome', 'unhappy', 'unharmed', 'unhealthy', 'unheated', 'unheeded', 'unhelpful', 'unhesitating', 'unhurried', 'uniform', 'unilateral', 'unimaginable', 'unimaginative', 'unimpeachable', 'unimpeded', 'unimpressive', 'unincorporated', 'uninformed', 'uninhabitable', 'uninhibited', 'uninitiated', 'uninjured', 'uninspired', 'uninsurable', 'unintelligent', 'unintelligible', 'unintended', 'unintentional', 'uninterested', 'uninterrupted', 'uninvited', 'unique', 'united', 'universal', 'unjust', 'unjustifiable', 'unkempt', 'unkind', 'unknowing', 'unknown', 'unlawful', 'unlicensed', 'unlikable', 'unlikely', 'unlivable', 'unloved', 'unlucky', 'unmanageable', 'unmanned', 'unmarketable', 'unmasked', 'unmatched', 'unmemorable', 'unmentionable', 'unmerciful', 'unmistakable', 'unmitigated', 'unmodified', 'unmotivated', 'unnatural', 'unnecessary', 'unnerved', 'unnerving', 'unnoticeable', 'unobserved', 'unobtainable', 'unobtrusive', 'unofficial', 'unopened', 'unopposed', 'unorthodox', 'unostentatious', 'unpalatable', 'unpardonable', 'unpersuasive', 'unperturbed', 'unplanned', 'unpleasant', 'unprecedented', 'unpredictable', 'unpretentious', 'unprincipled', 'unproductive', 'unprofessional', 'unprofitable', 'unpromising', 'unpronounceable', 'unprovoked', 'unqualified', 'unquantifiable', 'unquenchable', 'unquestionable', 'unquestioned', 'unquestioning', 'unraveled', 'unreachable', 'unreadable', 'unrealistic', 'unrealized', 'unreasonable', 'unreceptive', 'unrecognizable', 'unrecognized', 'unredeemable', 'unregulated', 'unrelenting', 'unreliable', 'unremarkable', 'unremitting', 'unrepentant', 'unrepresentative', 'unrepresented', 'unreserved', 'unrespectable', 'unresponsive', 'unrestrained', 'unripe', 'unrivaled', 'unromantic', 'unruffled', 'unruly', 'unsafe', 'unsalvageable', 'unsatisfactory', 'unsatisfied', 'unscheduled', 'unscholarly', 'unscientific', 'unscrupulous', 'unseasonable', 'unseemly', 'unselfish', 'unsettled', 'unsettling', 'unshakable', 'unshapely', 'unsightly', 'unsigned', 'unsinkable', 'unskilled', 'unsociable', 'unsolicited', 'unsolvable', 'unsolved', 'unsophisticated', 'unsound', 'unsparing', 'unspeakable', 'unspoiled', 'unstable', 'unstated', 'unsteady', 'unstoppable', 'unstressed', 'unstructured', 'unsubstantial', 'unsubstantiated', 'unsuccessful', 'unsuitable', 'unsuited', 'unsupervised', 'unsupported', 'unsure', 'unsurpassable', 'unsurpassed', 'unsurprising', 'unsuspected', 'unsuspecting', 'unsustainable', 'unsympathetic', 'unsystematic', 'untainted', 'untamable', 'untamed', 'untapped', 'untenable', 'untested', 'unthinkable', 'unthinking', 'untidy', 'untimely', 'untitled', 'untouchable', 'untraditional', 'untrained', 'untried', 'untroubled', 'untrustworthy', 'untruthful', 'unused', 'unusual', 'unverified', 'unwary', 'unwashed', 'unwatchable', 'unwavering', 'unwholesome', 'unwieldy', 'unwilling', 'unwise', 'unwitting', 'unworkable', 'unworldly', 'unworthy', 'unwritten', 'unyielding', 'upbeat', 'upmost', 'upper', 'uppity', 'upright', 'uproarious', 'upset', 'upsetting', 'upstairs', 'uptight', 'up-to-date', 'up-to-the-minute', 'upward', 'urbane', 'urgent', 'usable', 'used', 'useful', 'useless', 'usual', 'utilitarian', 'utopian', 'utter', 'uttermost', 'vacant', 'vacillating', 'vacuous', 'vagabond', 'vagrant', 'vague', 'vain', 'valiant', 'valid', 'valorous', 'valuable', 'vanishing', 'vapid', 'vaporous', 'variable', 'varied', 'various', 'varying', 'vast', 'vegetable', 'vegetarian', 'vegetative', 'vehement', 'velvety', 'venal', 'venerable', 'vengeful', 'venomous', 'venturesome', 'venturous', 'veracious', 'verbal', 'verbose', 'verdant', 'verifiable', 'verified', 'veritable', 'vernacular', 'versatile', 'versed', 'vertical', 'very', 'vexed', 'vexing', 'viable', 'vibrant', 'vibrating', 'vicarious', 'vicious', 'victorious', 'vigilant', 'vigorous', 'vile', 'villainous', 'vindictive', 'vinegary', 'violent', 'violet', 'viperous', 'viral', 'virtual', 'virtuous', 'virulent', 'visceral', 'viscous', 'visible', 'visionary', 'visual', 'vital', 'vitriolic', 'vivacious', 'vivid', 'vocal', 'vocational', 'voiceless', 'volatile', 'volcanic', 'voluminous', 'voluntary', 'voluptuous', 'voracious', 'vulgar', 'vulnerable', 'wacky', 'wailing', 'waiting', 'wakeful', 'wandering', 'wanting', 'wanton', 'warlike', 'warm', 'warmest', 'warning', 'warring', 'wary', 'waspish', 'waste', 'wasted', 'wasteful', 'watchful', 'waterlogged', 'waterproof', 'watertight', 'watery', 'wavering', 'wax', 'waxen', 'weak', 'weakened', 'weak-willed', 'wealthy', 'wearisome', 'weary', 'wee', 'weedy', 'week-long', 'weekly', 'weightless', 'weighty', 'weird', 'welcoming', 'well', 'well-adjusted', 'well-argued', 'well-aware', 'well-balanced', 'well-behaved', 'well-built', 'well-conceived', 'well-considered', 'well-crafted', 'well-deserved', 'well-developed', 'well-done', 'well-dressed', 'well-educated', 'well-equipped', 'well-established', 'well-founded', 'well-groomed', 'well-heeled', 'well-honed', 'well-informed', 'well-intentioned', 'well-kempt', 'well-known', 'well-liked', 'well-lit', 'well-made', 'well-maintained', 'well-mannered', 'well-meaning', 'well-off', 'well-placed', 'well-planned', 'well-prepared', 'well-qualified', 'well-read', 'well-received', 'well-rounded', 'well-spoken', 'well-suited', 'well-thought-of', 'well-thought-out', 'well-to-do', 'well-traveled', 'well-used', 'well-versed', 'well-worn', 'well-written', 'west', 'western', 'wet', 'what', 'wheezing', 'which', 'whimpering', 'whimsical', 'whining', 'whispering', 'whistling', 'white', 'whole', 'wholehearted', 'wholesale', 'wholesome', 'whooping', 'whopping', 'whose', 'wicked', 'wide', 'wide-eyed', 'wide-ranging', 'widespread', 'wiggly', 'wild', 'willful', 'willing', 'wily', 'windy', 'winning', 'winsome', 'winter', 'wintery', 'wiry', 'wise', 'wishful', 'wispy', 'wistful', 'withering', 'witless', 'witty', 'wizardly', 'wobbly', 'woeful', 'wolfish', 'wonderful', 'wondrous', 'wonted', 'wood', 'wooden', 'wooing', 'wool', 'woolen', 'woozy', 'wordless', 'wordy', 'work', 'workable', 'working', 'work-oriented', 'worldly', 'worn', 'worn down', 'worn out', 'worried', 'worrisome', 'worrying', 'worse', 'worshipful', 'worst', 'worth', 'worthless', 'worthwhile', 'worthy', 'wounding', 'wrathful', 'wrenching', 'wretched', 'wriggling', 'wriggly', 'wrinkled', 'wrinkly', 'written', 'wrong', 'wrongful', 'wry', 'yawning', 'yearly', 'yearning', 'yellow', 'yelping', 'yielding', 'young', 'younger', 'youngest', 'youthful', 'yummy', 'zany', 'zealous', 'zestful', 'zesty', 'zippy', 'zonked', 'zoological']
-nouns = ['aardvark', 'abacus', 'abbey', 'abbreviation', 'abdomen', 'ability', 'abnormality', 'abolishment', 'abortion', 'abrogation', 'absence', 'abundance', 'academics', 'academy', 'accelerant', 'accelerator', 'accent', 'acceptance', 'access', 'accessory', 'accident', 'accommodation', 'accompanist', 'accomplishment', 'accord', 'accordance', 'accordion', 'account', 'accountability', 'accountant', 'accounting', 'accuracy', 'accusation', 'acetate', 'achievement', 'achiever', 'acid', 'acknowledgment', 'acoustics', 'acquaintance', 'acquisition', 'acre', 'acrylic', 'act', 'action', 'activation', 'activist', 'activity', 'actor', 'actress', 'acupuncture', 'ad', 'adaptation', 'adapter', 'addiction', 'addition', 'address', 'adjective', 'adjustment', 'admin', 'administration', 'administrator', 'admire', 'admission', 'adobe', 'adoption', 'adrenalin', 'adrenaline', 'advance', 'advancement', 'advantage', 'advent', 'advertisement', 'advertising', 'advice', 'adviser', 'advocacy', 'advocate', 'affair', 'affect', 'affidavit', 'affiliate', 'affinity', 'afoul', 'afterlife', 'aftermath', 'afternoon', 'aftershave', 'aftershock', 'afterthought', 'age', 'agency', 'agenda', 'agent', 'aggradation', 'aggression', 'aglet', 'agony', 'agreement', 'agriculture', 'aid', 'aide', 'aim', 'air', 'airbag', 'airbus', 'aircraft', 'airfare', 'airfield', 'airforce', 'airline', 'airmail', 'airman', 'airplane', 'airport', 'airship', 'airspace', 'alarm', 'alb', 'albatross', 'album', 'alcohol', 'alcove', 'alder', 'alert', 'algebra', 'algorithm', 'alias', 'alibi', 'alien', 'allegation', 'allergist', 'alley', 'alliance', 'alligator', 'allocation', 'allowance', 'alloy', 'alluvium', 'almanac', 'almighty', 'almond', 'alpaca', 'alpenglow', 'alpenhorn', 'alpha', 'alphabet', 'altar', 'alteration', 'alternative', 'altitude', 'alto', 'aluminium', 'aluminum', 'amazement', 'amazon', 'ambassador', 'amber', 'ambience', 'ambiguity', 'ambition', 'ambulance', 'amendment', 'amenity', 'ammunition', 'amnesty', 'amount', 'amusement', 'anagram', 'analgesia', 'analog', 'analogue', 'analogy', 'analysis', 'analyst', 'analytics', 'anarchist', 'anarchy', 'anatomy', 'ancestor', 'android', 'anesthesiologist', 'anesthesiology', 'angel', 'anger', 'angina', 'angiosperm', 'angle', 'angora', 'angstrom', 'anguish', 'animal', 'anime', 'ankle', 'anklet', 'anniversary', 'announcement', 'annual', 'anorak', 'answer', 'ant', 'anteater', 'antecedent', 'antechamber', 'antelope', 'antennae', 'anterior', 'anthropology', 'antibody', 'anticipation', 'anticodon', 'antigen', 'antique', 'antiquity', 'antler', 'anxiety', 'anybody', 'anyone', 'anything', 'anywhere', 'apartment', 'ape', 'aperitif', 'apology', 'app', 'apparatus', 'apparel', 'appeal', 'appearance', 'appellation', 'appendix', 'appetite', 'applause', 'apple', 'applewood', 'appliance', 'application', 'appointment', 'appreciation', 'apprehension', 'approach', 'appropriation', 'approval', 'apron', 'apse', 'aquarium', 'aquifer', 'arcade', 'arch', 'arch-rival', 'archaeologist', 'archaeology', 'archeology', 'archer', 'architect', 'architecture', 'archives', 'area', 'arena', 'argument', 'arithmetic', 'ark', 'arm', 'arm-rest', 'armadillo', 'armament', 'armchair', 'armoire', 'armor', 'armour', 'armpit', 'armrest', 'army', 'arrangement', 'array', 'arrest', 'arrival', 'arrogance', 'arrow', 'art', 'artery', 'arthur', 'artichoke', 'article', 'artifact', 'artificer', 'artist', 'ascend', 'ascent', 'ascot', 'ash', 'ashram', 'ashtray', 'aside', 'asparagus', 'aspect', 'asphalt', 'ass', 'assassination', 'assault', 'assembly', 'assertion', 'assessment', 'asset', 'assignment', 'assist', 'assistance', 'assistant', 'associate', 'association', 'assumption', 'assurance', 'asterisk', 'astrakhan', 'astrolabe', 'astrologer', 'astrology', 'astronomy', 'asymmetry', 'atelier', 'atheist', 'athlete', 'athletics', 'ATM', 'atmosphere', 'atom', 'atrium', 'attachment', 'attack', 'attacker', 'attainment', 'attempt', 'attendance', 'attendant', 'attention', 'attenuation', 'attic', 'attitude', 'attorney', 'attraction', 'attribute', 'auction', 'audience', 'audit', 'auditorium', 'aunt', 'authentication', 'authenticity', 'author', 'authorisation', 'authority', 'authorization', 'auto', 'autoimmunity', 'automaton', 'autumn', 'availability', 'avalanche', 'avenue', 'average', 'award', 'awareness', 'awe', 'axis', 'azimuth', 'babe', 'baboon', 'babushka', 'baby', 'bachelor', 'back', 'back-up', 'backbone', 'backburn', 'backdrop', 'background', 'backpack', 'backup', 'backyard', 'bacon', 'bacterium', 'badge', 'badger', 'bafflement', 'bag', 'bagel', 'baggage', 'baggy', 'bagpipe', 'bail', 'bait', 'bake', 'baker', 'bakery', 'bakeware', 'balaclava', 'balalaika', 'balance', 'balcony', 'ball', 'ballet', 'balloon', 'balloonist', 'ballot', 'ballpark', 'bamboo', 'ban', 'banana', 'band', 'bandana', 'bandanna', 'bandolier', 'bandwidth', 'bangle', 'banjo', 'bank', 'bankbook', 'banker', 'banking', 'bankruptcy', 'banner', 'banquette', 'banyan', 'baobab', 'bar', 'barbecue', 'barbeque', 'barber', 'barbiturate', 'bargain', 'barge', 'baritone', 'barium', 'bark', 'barn', 'barometer', 'barracks', 'barrage', 'barrel', 'barrier', 'barstool', 'bartender', 'base', 'baseball', 'baseboard', 'baseline', 'basement', 'basics', 'basin', 'basis', 'basket', 'basketball', 'bass', 'bassinet', 'bassoon', 'bat', 'bath', 'bather', 'bathhouse', 'bathrobe', 'bathroom', 'bathtub', 'battalion', 'batter', 'battery', 'batting', 'battle', 'battleship', 'bay', 'bayou', 'beach', 'bead', 'beak', 'beam', 'bean', 'beanie', 'beanstalk', 'bear', 'beard', 'beast', 'beastie', 'beat', 'beating', 'beauty', 'beaver', 'beck', 'bed', 'bedrock', 'bedroom', 'bee', 'beech', 'beef', 'beer', 'beet', 'beetle', 'beggar', 'beginner', 'beginning', 'begonia', 'behalf', 'behavior', 'behaviour', 'beheading', 'behest', 'behold', 'being', 'belfry', 'belief', 'believer', 'bell', 'belligerency', 'bellows', 'belly', 'belt', 'ben', 'bench', 'bend', 'beneficiary', 'benefit', 'bengal', 'beret', 'berry', 'best-seller', 'bestseller', 'bet', 'beverage', 'beyond', 'bias', 'bibliography', 'bicycle', 'bid', 'bidder', 'bidding', 'bidet', 'bifocals', 'bijou', 'bike', 'bikini', 'bill', 'billboard', 'billing', 'billion', 'bin', 'binoculars', 'biology', 'biopsy', 'biosphere', 'biplane', 'birch', 'bird', 'bird-watcher', 'birdbath', 'birdcage', 'birdhouse', 'birth', 'birthday', 'bit', 'bite', 'bitter', 'black', 'blackberry', 'blackbird', 'blackboard', 'blackfish', 'bladder', 'blade', 'blame', 'blank', 'blanket', 'blast', 'blazer', 'blend', 'blessing', 'blight', 'blinker', 'blister', 'blizzard', 'block', 'blocker', 'blog', 'blogger', 'blood', 'bloodflow', 'bloom', 'bloomer', 'bloomers', 'blossom', 'blouse', 'blow', 'blowgun', 'blowhole', 'blue', 'blueberry', 'blush', 'boar', 'board', 'boat', 'boatload', 'boatyard', 'bob', 'bobcat', 'body', 'bog', 'bolero', 'bolt', 'bomb', 'bomber', 'bombing', 'bond', 'bonding', 'bondsman', 'bone', 'bonfire', 'bongo', 'bonnet', 'bonsai', 'bonus', 'boogeyman', 'book', 'bookcase', 'bookend', 'booking', 'booklet', 'boolean', 'boom', 'boon', 'boost', 'booster', 'boot', 'bootee', 'bootie', 'booty', 'border', 'bore', 'borrower', 'borrowing', 'bosom', 'boss', 'botany', 'bother', 'bottle', 'bottling', 'bottom', 'bottom-line', 'boudoir', 'bough', 'boulder', 'boulevard', 'boundary', 'bouquet', 'bourgeoisie', 'bout', 'boutique', 'bow', 'bower', 'bowl', 'bowler', 'bowling', 'bowtie', 'box', 'boxer', 'boxspring', 'boy', 'boycott', 'boyfriend', 'boyhood', 'bra', 'brace', 'bracelet', 'bracket', 'brain', 'brake', 'branch', 'brand', 'brandy', 'brass', 'brassiere', 'bratwurst', 'bread', 'breadcrumb', 'break', 'breakdown', 'breakfast', 'breakpoint', 'breakthrough', 'breastplate', 'breath', 'breeze', 'brewer', 'bribery', 'brick', 'bricklaying', 'bride', 'bridge', 'brief', 'briefing', 'briefly', 'briefs', 'brilliant', 'brink', 'broad', 'broadcast', 'broccoli', 'brochure', 'broiler', 'broker', 'bronchitis', 'bronco', 'bronze', 'brooch', 'brood', 'brook', 'broom', 'brother', 'brother-in-law', 'brow', 'brown', 'browser', 'browsing', 'brush', 'brushfire', 'brushing', 'bubble', 'buck', 'bucket', 'buckle', 'bud', 'buddy', 'budget', 'buffalo', 'buffer', 'buffet', 'bug', 'buggy', 'bugle', 'building', 'bulb', 'bulk', 'bull', 'bull-fighter', 'bulldozer', 'bullet', 'bump', 'bumper', 'bun', 'bunch', 'bungalow', 'bunghole', 'bunkhouse', 'burden', 'bureau', 'burglar', 'burial', 'burlesque', 'burn', 'burn-out', 'burning', 'burst', 'bus', 'bush', 'business', 'businessman', 'bust', 'bustle', 'butane', 'butcher', 'butler', 'butter', 'butterfly', 'button', 'buy', 'buyer', 'buying', 'buzz', 'buzzard', 'c-clamp', 'cabana', 'cabbage', 'cabin', 'cabinet', 'cable', 'caboose', 'cacao', 'cactus', 'caddy', 'cadet', 'cafe', 'caffeine', 'caftan', 'cage', 'cake', 'calcification', 'calculation', 'calculator', 'calculus', 'calendar', 'calf', 'caliber', 'calibre', 'calico', 'call', 'calm', 'camel', 'cameo', 'camera', 'camp', 'campaign', 'campaigning', 'campanile', 'camper', 'campus', 'can', 'canal', 'cancel', 'cancer', 'candelabra', 'candidacy', 'candidate', 'candle', 'candy', 'cane', 'cannibal', 'cannon', 'canoe', 'canon', 'canopy', 'canteen', 'canvas', 'cap', 'capability', 'capacity', 'cape', 'capital', 'capitalism', 'capitulation', 'capon', 'cappelletti', 'cappuccino', 'captain', 'caption', 'captor', 'car', 'caravan', 'carbon', 'carboxyl', 'card', 'cardboard', 'cardigan', 'care', 'career', 'cargo', 'carload', 'carnation', 'carnival', 'carol', 'carotene', 'carp', 'carpenter', 'carpet', 'carpeting', 'carport', 'carriage', 'carrier', 'carrot', 'carry', 'cart', 'cartel', 'carter', 'cartilage', 'cartload', 'cartoon', 'cartridge', 'carving', 'cascade', 'case', 'casement', 'cash', 'cashier', 'casino', 'casket', 'casserole', 'cassock', 'cast', 'castanet', 'castle', 'casualty', 'cat', 'catacomb', 'catalogue', 'catalysis', 'catalyst', 'catamaran', 'catastrophe', 'catch', 'catcher', 'category', 'caterpillar', 'cathedral', 'cation', 'catsup', 'cattle', 'cauliflower', 'causal', 'cause', 'causeway', 'caution', 'cave', 'caviar', 'CD', 'ceiling', 'celebration', 'celebrity', 'celeriac', 'celery', 'cell', 'cellar', 'cello', 'celsius', 'cement', 'cemetery', 'cenotaph', 'census', 'cent', 'center', 'centimeter', 'centre', 'centurion', 'century', 'cephalopod', 'ceramic', 'ceramics', 'cereal', 'ceremony', 'certainty', 'certificate', 'certification', 'cesspool', 'chafe', 'chain', 'chainstay', 'chair', 'chairlift', 'chairman', 'chairperson', 'chaise', 'chalet', 'chalice', 'chalk', 'challenge', 'chamber', 'champagne', 'champion', 'championship', 'chance', 'chandelier', 'change', 'channel', 'chaos', 'chap', 'chapel', 'chaplain', 'chapter', 'character', 'characteristic', 'characterization', 'chard', 'charge', 'charity', 'charlatan', 'charm', 'charset', 'chart', 'charter', 'chasm', 'chassis', 'chastity', 'chasuble', 'chateau', 'chatter', 'chauffeur', 'check', 'checking', 'checkout', 'checkroom', 'cheek', 'cheer', 'cheese', 'cheetah', 'chef', 'chem', 'chemical', 'chemistry', 'chemotaxis', 'cheque', 'cherry', 'chess', 'chest', 'chick', 'chicken', 'chicory', 'chief', 'chiffonier', 'child', 'childbirth', 'childhood', 'chili', 'chill', 'chime', 'chimpanzee', 'chin', 'chino', 'chip', 'chipmunk', 'chit-chat', 'chivalry', 'chive', 'chocolate', 'choice', 'choir', 'choker', 'cholesterol', 'choosing', 'chop', 'chopstick', 'chord', 'chorus', 'chowder', 'chrome', 'chromolithograph', 'chronicle', 'chronograph', 'chronometer', 'chub', 'chuck', 'chug', 'church', 'churn', 'cicada', 'cigarette', 'cinema', 'circadian', 'circle', 'circuit', 'circulation', 'circumference', 'circumstance', 'cirrhosis', 'cirrus', 'citizen', 'citizenship', 'city', 'civilian', 'civilisation', 'civilization', 'claim', 'clam', 'clan', 'clank', 'clapboard', 'clarification', 'clarinet', 'clarity', 'clasp', 'class', 'classic', 'classification', 'classmate', 'classroom', 'clause', 'clave', 'clavicle', 'clavier', 'claw', 'clay', 'cleaner', 'clearance', 'clearing', 'cleat', 'cleavage', 'clef', 'cleft', 'clergyman', 'cleric', 'clerk', 'click', 'client', 'cliff', 'climate', 'climb', 'clinic', 'clip', 'clipboard', 'clipper', 'cloak', 'cloakroom', 'clock', 'clockwork', 'clogs', 'cloister', 'clone', 'close', 'closet', 'closing', 'closure', 'cloth', 'clothes', 'clothing', 'cloud', 'cloudburst', 'clove', 'clover', 'club', 'clue', 'cluster', 'clutch', 'co-producer', 'coach', 'coal', 'coalition', 'coast', 'coat', 'cob', 'cobweb', 'cockpit', 'cockroach', 'cocktail', 'cocoa', 'coconut', 'cod', 'code', 'codepage', 'codon', 'codpiece', 'coevolution', 'cofactor', 'coffee', 'coffin', 'cohesion', 'cohort', 'coil', 'coin', 'coincidence', 'coinsurance', 'coke', 'cold', 'coliseum', 'collaboration', 'collagen', 'collapse', 'collar', 'collateral', 'colleague', 'collection', 'collectivisation', 'collectivization', 'collector', 'college', 'collision', 'colloquy', 'colon', 'colonial', 'colonialism', 'colonisation', 'colonization', 'colony', 'color', 'colorlessness', 'colt', 'column', 'columnist', 'comb', 'combat', 'combination', 'combine', 'comeback', 'comedy', 'comfort', 'comfortable', 'comic', 'comics', 'comma', 'command', 'commander', 'commandment', 'comment', 'commerce', 'commercial', 'commission', 'commitment', 'committee', 'commodity', 'common', 'commonsense', 'commotion', 'communicant', 'communication', 'communion', 'communist', 'community', 'commuter', 'company', 'comparison', 'compass', 'compassion', 'compassionate', 'compensation', 'competence', 'competition', 'competitor', 'complaint', 'complement', 'completion', 'complex', 'complexity', 'compliance', 'complication', 'complicity', 'compliment', 'component', 'comportment', 'composer', 'composite', 'composition', 'compost', 'comprehension', 'compress', 'compromise', 'comptroller', 'compulsion', 'computer', 'comradeship', 'con', 'concentrate', 'concentration', 'concept', 'conception', 'concern', 'concert', 'conclusion', 'concrete', 'condition', 'condominium', 'condor', 'conduct', 'conductor', 'cone', 'confectionery', 'conference', 'confidence', 'confidentiality', 'configuration', 'confirmation', 'conflict', 'conformation', 'confusion', 'conga', 'congo', 'congregation', 'congress', 'congressman', 'congressperson', 'conifer', 'connection', 'connotation', 'conscience', 'consciousness', 'consensus', 'consent', 'consequence', 'conservation', 'conservative', 'consideration', 'consignment', 'consist', 'consistency', 'console', 'consonant', 'conspiracy', 'conspirator', 'constant', 'constellation', 'constitution', 'constraint', 'construction', 'consul', 'consulate', 'consulting', 'consumer', 'consumption', 'contact', 'contact lens', 'contagion', 'container', 'content', 'contention', 'contest', 'context', 'continent', 'contingency', 'continuity', 'contour', 'contract', 'contractor', 'contrail', 'contrary', 'contrast', 'contribution', 'contributor', 'control', 'controller', 'controversy', 'convection', 'convenience', 'convention', 'conversation', 'conversion', 'convert', 'convertible', 'conviction', 'cook', 'cookie', 'cooking', 'coonskin', 'cooperation', 'coordination', 'coordinator', 'cop', 'cop-out', 'cope', 'copper', 'copy', 'copying', 'copyright', 'copywriter', 'coral', 'cord', 'corduroy', 'core', 'cork', 'cormorant', 'corn', 'corner', 'cornerstone', 'cornet', 'corporal', 'fall', 'fallacy', 'falling-out', 'fame', 'familiar', 'familiarity', 'family', 'fan', 'fang', 'fanlight', 'fanny', 'fanny-pack', 'fantasy', 'farm', 'farmer', 'farming', 'farmland', 'fascia', 'fashion', 'fat', 'fate', 'father', 'father-in-law', 'fatigue', 'fatigues', 'faucet', 'fault', 'fav', 'favor', 'favorite', 'fawn', 'fax', 'fear', 'feast', 'feather', 'feature', 'fedelini', 'federation', 'fedora', 'fee', 'feed', 'feedback', 'feeding', 'feel', 'feeling', 'fellow', 'felony', 'female', 'fen', 'fence', 'fencing', 'fender', 'feng', 'ferry', 'ferryboat', 'fertilizer', 'festival', 'fetus', 'few', 'fiber', 'fiberglass', 'fibre', 'fibroblast', 'fibrosis', 'ficlet', 'fiction', 'fiddle', 'field', 'fiery', 'fiesta', 'fifth', 'fig', 'fight', 'fighter', 'figure', 'figurine', 'file', 'filing', 'fill', 'filly', 'film', 'filter', 'filth', 'final', 'finance', 'financing', 'finding', 'fine', 'finer', 'finger', 'fingernail', 'finish', 'finisher', 'fir', 'fire', 'fireman', 'fireplace', 'firewall', 'firm', 'first', 'fish', 'fishbone', 'fisherman', 'fishery', 'fishing', 'fishmonger', 'fishnet', 'fisting', 'fit', 'fitness', 'fix', 'fixture', 'flag', 'flair', 'flame', 'flanker', 'flare', 'flash', 'flat', 'flatboat', 'flavor', 'flax', 'fleck', 'fleece', 'flesh', 'flexibility', 'flick', 'flicker', 'flight', 'flint', 'flintlock', 'flip-flops', 'flock', 'flood', 'floodplain', 'floor', 'flour', 'flow', 'flower', 'flu', 'flugelhorn', 'fluke', 'flume', 'flung', 'flute', 'fly', 'flytrap', 'foam', 'fob', 'focus', 'fog', 'fold', 'folder', 'folk', 'folklore', 'follower', 'following', 'fondue', 'font', 'food', 'fool', 'foot', 'footage', 'football', 'footnote', 'footprint', 'footrest', 'footstep', 'footstool', 'footwear', 'forage', 'forager', 'foray', 'force', 'ford', 'forearm', 'forebear', 'forecast', 'forehead', 'foreigner', 'forelimb', 'forest', 'forestry', 'forever', 'forgery', 'fork', 'form', 'formal', 'formamide', 'format', 'formation', 'former', 'formula', 'fort', 'forte', 'fortnight', 'fortress', 'fortune', 'forum', 'foundation', 'founder', 'founding', 'fountain', 'fourths', 'fowl', 'fox', 'foxglove', 'fraction', 'fragrance', 'frame', 'framework', 'fratricide', 'fraud', 'fraudster', 'freak', 'freckle', 'freedom', 'freelance', 'freezer', 'freezing', 'freight', 'freighter', 'frenzy', 'freon', 'frequency', 'fresco', 'friction', 'fridge', 'friend', 'friendship', 'frigate', 'fright', 'fringe', 'frock', 'frog', 'front', 'frontier', 'frost', 'frown', 'fruit', 'frustration', 'fry', 'fuel', 'fugato', 'fulfillment', 'full', 'fun', 'function', 'functionality', 'fund', 'funding', 'fundraising', 'funeral', 'fur', 'furnace', 'furniture', 'furry', 'fusarium', 'futon', 'future', 'gadget', 'gaffe', 'gaffer', 'gain', 'gaiters', 'gale', 'gall-bladder', 'gallery', 'galley', 'gallon', 'galoshes', 'gambling', 'game', 'gamebird', 'gaming', 'gamma-ray', 'gander', 'gang', 'gap', 'garage', 'garb', 'garbage', 'garden', 'garlic', 'garment', 'garter', 'gas', 'gasket', 'gasoline', 'gasp', 'gastropod', 'gate', 'gateway', 'gather', 'gathering', 'gator', 'gauge', 'gauntlet', 'gavel', 'gazebo', 'gazelle', 'gear', 'gearshift', 'geek', 'gel', 'gelding', 'gem', 'gemsbok', 'gender', 'gene', 'general', 'generation', 'generator', 'generosity', 'genetics', 'genie', 'genius', 'genocide', 'genre', 'gentleman', 'geography', 'geology', 'geometry', 'geranium', 'gerbil', 'gesture', 'geyser', 'gherkin', 'ghost', 'giant', 'gift', 'gig', 'gigantism', 'giggle', 'ginseng', 'giraffe', 'girdle', 'girl', 'girlfriend', 'git', 'glacier', 'gladiolus', 'glance', 'gland', 'glass', 'glasses', 'glee', 'glen', 'glider', 'gliding', 'glimpse', 'globe', 'glockenspiel', 'gloom', 'glory', 'glove', 'glow', 'glucose', 'glue', 'glut', 'glutamate', 'go-kart', 'goal', 'goat', 'gobbler', 'god', 'goddess', 'godfather', 'godmother', 'godparent', 'goggles', 'going', 'gold', 'goldfish', 'golf', 'gondola', 'gong', 'good', 'good-bye', 'goodbye', 'goodie', 'goodness', 'goodnight', 'goodwill', 'goose', 'gopher', 'gore-tex', 'gorilla', 'gosling', 'gossip', 'governance', 'government', 'governor', 'gown', 'grab-bag', 'grace', 'grade', 'gradient', 'graduate', 'graduation', 'graffiti', 'graft', 'grain', 'gram', 'grammar', 'gran', 'grand', 'grant', 'grape', 'grapefruit', 'graph', 'graphic', 'grasp', 'grass', 'grasshopper', 'grassland', 'gratitude', 'gravel', 'gravitas', 'gravity', 'gray', 'grease', 'greatness', 'greed', 'green', 'greenhouse', 'grenade', 'grey', 'grief', 'grill', 'grin', 'grip', 'gripper', 'grit', 'grocery', 'ground', 'group', 'grouper', 'grouse', 'growth', 'guarantee', 'guard', 'guerrilla', 'guess', 'guest', 'guestbook', 'guidance', 'guide', 'guideline', 'guilder', 'guilt', 'guilty', 'guitar', 'guitarist', 'gum', 'gumshoe', 'gun', 'gunpowder', 'gutter', 'guy', 'gym', 'gymnast', 'gymnastics', 'gynaecology', 'gyro', 'habit', 'habitat', 'hacienda', 'hacksaw', 'hackwork', 'hail', 'hair', 'haircut', 'half', 'half-brother', 'half-sister', 'halibut', 'hall', 'halloween', 'hallway', 'halt', 'hamburger', 'hammer', 'hammock', 'hamster', 'hand', 'hand-holding', 'handball', 'handful', 'handgun', 'handicap', 'handle', 'handlebar', 'handmaiden', 'handover', 'handrail', 'handsaw', 'happening', 'happiness', 'harald', 'harbor', 'harbour', 'hard-hat', 'hardboard', 'hardcover', 'hardening', 'hardhat', 'hardship', 'hardware', 'hare', 'harm', 'harmonica', 'harmonise', 'harmonize', 'harmony', 'harp', 'harpooner', 'harpsichord', 'harvest', 'harvester', 'hashtag', 'hassock', 'haste', 'hat', 'hatbox', 'hatchet', 'hate', 'hatred', 'haunt', 'haven', 'haversack', 'havoc', 'hawk', 'hay', 'haze', 'hazel', 'head', 'headache', 'headlight', 'headline', 'headquarters', 'headrest', 'health', 'health-care', 'hearing', 'hearsay', 'heart', 'heart-throb', 'heartache', 'heartbeat', 'hearth', 'hearthside', 'heartwood', 'heat', 'heater', 'heating', 'heaven', 'heavy', 'hectare', 'hedge', 'hedgehog', 'heel', 'height', 'heir', 'heirloom', 'helicopter', 'helium', 'hell', 'hellcat', 'hello', 'helmet', 'helo', 'help', 'hemisphere', 'hemp', 'hen', 'hepatitis', 'herb', 'heritage', 'hermit', 'hero', 'heroine', 'heron', 'herring', 'hesitation', 'heterosexual', 'hexagon', 'heyday', 'hiccups', 'hide', 'hierarchy', 'high', 'high-rise', 'highland', 'highlight', 'highway', 'hike', 'hiking', 'hill', 'hint', 'hip', 'hippodrome', 'hippopotamus', 'hire', 'hiring', 'historian', 'history', 'hit', 'hive', 'hobbit', 'hobby', 'hockey', 'hoe', 'hog', 'hold', 'holder', 'hole', 'holiday', 'home', 'homeland', 'homeownership', 'hometown', 'homework', 'homicide', 'homogenate', 'homonym', 'honesty', 'honey', 'honeybee', 'honor', 'honoree', 'hood', 'hoof', 'hook', 'hop', 'hope', 'hops', 'horde', 'horizon', 'hormone', 'horn', 'hornet', 'horror', 'horse', 'horst', 'hose', 'hosiery', 'hospice', 'hospital', 'hospitalization', 'hospitality', 'hospitalization', 'host', 'hostel', 'hostess', 'hotdog', 'hotel', 'hour', 'hourglass', 'house', 'houseboat', 'household', 'housewife', 'housework', 'housing', 'hovel', 'hovercraft', 'howard', 'howitzer', 'hub', 'hubcap', 'hubris', 'hug', 'hugger', 'hull', 'human', 'humanity', 'humidity', 'humor', 'humour', 'hunchback', 'hundred', 'hunger', 'hunt', 'hunter', 'hunting', 'hurdle', 'hurdler', 'hurricane', 'hurry', 'hurt', 'husband', 'hut', 'hutch', 'hyacinth', 'hybridisation', 'hybridization', 'hydrant', 'hydraulics', 'hydrocarb', 'hydrocarbon', 'hydrofoil', 'hydrogen', 'hydrolyse', 'hydrolysis', 'hydrolyze', 'hydroxyl', 'hyena', 'hygienic', 'hype', 'hyphenation', 'hypochondria', 'hypothermia', 'hypothesis', 'ice', 'ice-cream', 'icebreaker', 'icecream', 'icicle', 'icon', 'icy', 'id', 'idea', 'ideal', 'identification', 'identity', 'ideology', 'idiom', 'idiot', 'igloo',  'ikebana',  'illusion', 'illustration', 'image', 'imagination', 'imbalance', 'imitation', 'immigrant', 'immigration', 'immortal', 'impact', 'impairment', 'impediment', 'implement', 'implementation', 'implication', 'import', 'importance', 'impostor', 'impress', 'impression', 'imprisonment', 'impropriety', 'improvement', 'impudence', 'impulse', 'in-joke', 'in-laws', 'inability', 'inauguration', 'inbox', 'incandescence', 'incarnation', 'incense', 'incentive', 'inch', 'incidence', 'incident', 'incision', 'inclusion', 'income', 'incompetence', 'inconvenience', 'increase', 'incubation', 'independence', 'independent', 'index', 'indication', 'indicator', 'indigence', 'individual', 'industrialisation', 'industrialization', 'industry', 'inequality', 'inevitable', 'infancy', 'infant', 'infarction', 'infection', 'infiltration', 'infinite', 'infix', 'inflammation', 'inflation', 'influence', 'influx', 'info', 'information', 'infrastructure', 'infusion', 'inglenook', 'ingrate', 'ingredient', 'inhabitant', 'inheritance', 'inhibition', 'inhibitor', 'initial', 'initialise', 'initialize', 'initiative', 'injunction', 'injury', 'injustice', 'ink', 'inlay', 'inn', 'innervation', 'innocence', 'innocent', 'innovation', 'input', 'inquiry', 'inscription', 'insect', 'insert', 'inside', 'insight', 'insolence', 'insomnia', 'inspection', 'inspector', 'inspiration', 'installation', 'instance', 'instant', 'instinct', 'institute', 'institution', 'instruction', 'instructor', 'instrument', 'instrumentalist', 'instrumentation', 'insulation', 'insurance', 'insurgence', 'insurrection', 'integer', 'integral', 'integration', 'integrity', 'intellect', 'intelligence', 'intensity', 'intent', 'intention', 'intentionality', 'interaction', 'interchange', 'interconnection', 'intercourse', 'interest', 'interface', 'interferometer', 'interior', 'interject', 'interloper', 'internet', 'interpretation', 'interpreter', 'interval', 'intervenor', 'intervention', 'interview', 'interviewer', 'intestine', 'introduction', 'intuition', 'invader', 'invasion', 'invention', 'inventor', 'inventory', 'inverse', 'inversion', 'investigation', 'investigator', 'investment', 'investor', 'invitation', 'invite', 'invoice', 'involvement', 'iridescence', 'iris', 'iron', 'ironclad', 'irony', 'irrigation', 'ischemia', 'island', 'isogloss', 'isolation', 'issue', 'item', 'itinerary', 'ivory', 'jack', 'jackal', 'jacket', 'jade', 'jaguar', 'jail', 'jailhouse', 'jam', 'jar', 'jasmine', 'jaw', 'jazz', 'jealousy', 'jeans', 'jeep', 'jelly', 'jellyfish', 'jerk', 'jet', 'jewel', 'jeweller', 'jewellery', 'jewelry', 'jiffy', 'job', 'jockey', 'jodhpurs', 'joey', 'jogging', 'joint', 'joke', 'jot', 'journal', 'journalism', 'journalist', 'journey', 'joy', 'judge', 'judgment', 'judo', 'juggernaut', 'juice', 'jumbo', 'jump', 'jumper', 'jumpsuit', 'jungle', 'junior', 'junk', 'junker', 'junket', 'jury', 'justice', 'justification', 'jute', 'kale', 'kamikaze', 'kangaroo', 'karate', 'kayak', 'kazoo', 'keep', 'keeper', 'kendo', 'ketch', 'ketchup', 'kettle', 'kettledrum', 'key', 'keyboard', 'keyboarding', 'keystone', 'kick', 'kick-off', 'kid', 'kidney', 'kielbasa', 'kill', 'killer', 'killing', 'kilogram', 'kilometer', 'kilt', 'kimono', 'kinase', 'kind', 'kindness', 'king', 'kingdom', 'kingfish', 'kiosk', 'kiss', 'kit', 'kitchen', 'kite', 'kitsch', 'kitten', 'kitty', 'knee', 'kneejerk', 'knickers', 'knife', 'knife-edge', 'knight', 'knitting', 'knock', 'knot', 'know-how', 'knowledge', 'knuckle', 'koala', 'kohlrabi', 'lab', 'label', 'labor', 'laboratory', 'laborer', 'labour', 'labourer', 'lace', 'lack', 'lacquerware', 'lad', 'ladder', 'lady', 'ladybug', 'lag', 'lake', 'lamb', 'lament', 'lamp', 'lanai', 'land', 'landform', 'landing', 'landmine', 'landscape', 'lane', 'language', 'lantern', 'lap', 'laparoscope', 'lapdog', 'laptop', 'larch', 'larder', 'lark', 'larva', 'laryngitis', 'lasagna', 'lashes', 'last', 'latency', 'latex', 'lathe', 'latitude', 'latte', 'latter', 'laugh', 'laughter', 'laundry', 'lava', 'law', 'lawmaker', 'lawn', 'lawsuit', 'lawyer', 'lay', 'layer', 'layout', 'lead', 'leader', 'leadership', 'leading', 'leaf', 'league', 'leaker', 'leap', 'learning', 'leash', 'leather', 'leave', 'leaver', 'lecture', 'leek', 'leeway', 'left', 'leg', 'legacy', 'legal', 'legend', 'legging', 'legislation', 'legislator', 'legislature', 'legitimacy', 'legume', 'leisure', 'lemon', 'lemonade', 'lemur', 'lender', 'lending', 'length', 'lens', 'lentil', 'leopard', 'leprosy', 'lesson', 'letter', 'lettuce', 'level', 'lever', 'leverage', 'liability', 'liar', 'liberty', 'libido', 'library', 'license', 'licensing', 'lid', 'lie', 'lieu', 'lieutenant', 'life', 'lifestyle', 'lifetime', 'lift', 'ligand', 'light', 'lighting', 'lightning', 'lightscreen', 'ligula', 'likelihood', 'likeness', 'lilac', 'lily', 'limb', 'limestone', 'limit', 'limitation', 'limo', 'line', 'linen', 'liner', 'linguist', 'linguistics', 'lining', 'link', 'linkage', 'linseed', 'lion', 'lip', 'lipid', 'lipoprotein', 'lipstick', 'liquid', 'liquidity', 'liquor', 'list', 'listening', 'listing', 'literate', 'literature', 'litigation', 'litmus', 'litter', 'liver', 'livestock', 'living', 'lizard', 'llama', 'load', 'loading', 'loaf', 'loafer', 'loan', 'lobby', 'lobotomy', 'lobster', 'local', 'locality', 'location', 'lock', 'locker', 'locket', 'locomotive', 'locust', 'loft', 'log', 'loggia', 'logic', 'login', 'logistics', 'logo', 'loincloth', 'loneliness', 'longboat', 'longitude', 'look', 'lookout', 'loop', 'loophole', 'lord', 'loss', 'lot', 'lotion', 'lottery', 'lounge', 'lout', 'love', 'lover', 'loyalty', 'luck', 'luggage', 'lumber', 'lumberman', 'lunch', 'luncheonette', 'lunchroom', 'lung', 'lunge', 'lust', 'lute', 'luxury', 'lycra', 'lye', 'lymphocyte', 'lynx', 'lyocell', 'lyre', 'lyrics', 'lysine', 'macadamia', 'macaroni', 'machine', 'machinery', 'macrame', 'macro', 'macrofauna', 'madam', 'maelstrom', 'maestro', 'magazine', 'magic', 'magnet', 'magnitude', 'maid', 'maiden', 'mail', 'mailbox', 'mailer', 'mailing', 'mailman', 'main', 'mainland', 'mainstream', 'maintenance', 'major', 'major-league', 'majority', 'makeover', 'ruler', 'ruling', 'rum', 'rumor', 'run', 'runaway', 'runner', 'running', 'runway', 'rush', 'rust', 'rutabaga', 'rye', 'sabre', 'sac', 'sack', 'saddle', 'sadness', 'safari', 'safe', 'safeguard', 'safety', 'sage', 'sail', 'sailboat', 'sailing', 'sailor', 'saint', 'sake', 'salad', 'salary', 'sale', 'salesman', 'salmon', 'salon', 'saloon', 'salt', 'salute', 'samovar', 'sampan', 'sample', 'samurai', 'sanction', 'sanctity', 'sanctuary', 'sand', 'sandal', 'sandbar', 'sandwich', 'sanity', 'sardine', 'sari', 'sarong', 'sash', 'satellite', 'satin', 'satire', 'satisfaction', 'sauce', 'saucer', 'sausage', 'savage', 'saving', 'savings', 'savior', 'saviour', 'saw', 'saxophone', 'scaffold', 'scale', 'scallion', 'scalp', 'scam', 'scanner', 'scarecrow', 'scarf', 'scarification', 'scenario', 'scene', 'scenery', 'scent', 'schedule', 'scheduling', 'schema', 'scheme', 'schizophrenic', 'schnitzel', 'scholar', 'scholarship', 'school', 'schoolhouse', 'schooner', 'science', 'scientist', 'scimitar', 'scissors', 'scooter', 'scope', 'score', 'scorn', 'scout', 'scow', 'scrap', 'scraper', 'scratch', 'screamer', 'screen', 'screening', 'screenwriting', 'screw', 'screw-up', 'screwdriver', 'scrim', 'scrip', 'script', 'scripture', 'scrutiny', 'sculpting', 'sculptural', 'sculpture', 'sea', 'seabass', 'seafood', 'seagull', 'seal', 'seaplane', 'search', 'seashore', 'seaside', 'season', 'seat', 'second', 'secrecy', 'secret', 'secretariat', 'secretary', 'secretion', 'section', 'sectional', 'sector', 'security', 'sediment', 'seed', 'seeder', 'seeker', 'seep', 'segment', 'seizure', 'selection', 'self', 'self-confidence', 'self-control', 'self-esteem', 'seller', 'selling', 'semantics', 'semester', 'semicircle', 'semicolon', 'semiconductor', 'seminar', 'senate', 'senator', 'sender', 'senior', 'sense', 'sensibility', 'sensitive', 'sensitivity', 'sensor', 'sentence', 'sentencing', 'sentiment', 'sepal', 'separation', 'septicaemia', 'sequel', 'sequence', 'serial', 'series', 'sermon', 'serum', 'servant', 'server', 'service', 'servitude', 'session', 'set', 'setback', 'setting', 'settlement', 'settler', 'severity', 'sewer', 'shack', 'shackle', 'shade', 'shadow', 'shadowbox', 'shakedown', 'shaker', 'shallot', 'shallows', 'shame', 'shampoo', 'shanty', 'shape', 'share', 'shareholder', 'shark', 'shaw', 'shawl', 'shear', 'shearling', 'sheath', 'shed', 'sheep', 'sheet', 'shelf', 'shell', 'shelter', 'sherry', 'shield', 'shift', 'shin', 'shine', 'shingle', 'ship', 'shipper', 'shipping', 'shipyard', 'shirt', 'shirtdress', 'shoat', 'shock', 'shoe', 'shoe-horn', 'shoehorn', 'shoelace', 'shoemaker', 'shoestring', 'shofar', 'shoot', 'shootdown', 'shop', 'shopper', 'shopping', 'shore', 'shoreline', 'short', 'shortage', 'shorts', 'shortwave', 'shot', 'shoulder', 'shout', 'shovel', 'show', 'show-stopper', 'shower', 'shred', 'shrimp', 'shrine', 'shutdown', 'sibling', 'sick', 'sickness', 'side', 'sideboard', 'sideburns', 'sidecar', 'sidestream', 'sidewalk', 'siding', 'siege', 'sigh', 'sight', 'sightseeing', 'sign', 'signal', 'signature', 'signet', 'significance', 'signify', 'signup', 'silence', 'silica', 'silicon', 'silk', 'silkworm', 'sill', 'silly', 'silo', 'silver', 'similarity', 'simple', 'simplicity', 'simvastatin', 'sin', 'singer', 'singing', 'singular', 'sink', 'sinuosity', 'sip', 'sir', 'sister', 'sister-in-law', 'sitar', 'site', 'situation', 'size', 'skate', 'skating', 'skean', 'skeleton', 'ski', 'skiing', 'skill', 'skin', 'skirt', 'skull', 'skullcap', 'skullduggery', 'skunk', 'sky', 'skylight', 'skyline', 'skyscraper', 'skywalk', 'slang', 'slapstick', 'slash', 'slate', 'slave', 'slavery', 'sled', 'sledge', 'sleep', 'sleepiness', 'sleeping', 'sleet', 'sleuth', 'slice', 'slide', 'slider', 'slime', 'slip', 'slipper', 'slippers', 'slope', 'slot', 'sloth', 'slump', 'smell', 'smelting', 'smile', 'smith', 'smock', 'smog', 'smoke', 'smoking', 'smuggling', 'snack', 'snail', 'snake', 'snakebite', 'snap', 'snarl', 'sneaker', 'sneakers', 'sneeze', 'sniffle', 'snob', 'snorer', 'snow', 'snowboarding', 'snowflake', 'snowman', 'snowmobiling', 'snowplow', 'snowstorm', 'snowsuit', 'snuck', 'snug', 'snuggle', 'soap', 'soccer', 'socialism', 'socialist', 'society', 'sociology', 'sock', 'socks', 'soda', 'sofa', 'softball', 'softdrink', 'softening', 'software', 'soil', 'soldier', 'solicitation', 'solicitor', 'solidarity', 'solidity', 'soliloquy', 'solitaire', 'solution', 'solvency', 'sombrero', 'somebody', 'someone', 'someplace', 'somersault', 'something', 'somewhere', 'son', 'sonar', 'sonata', 'song', 'songbird', 'sonnet', 'soot', 'sophomore', 'soprano', 'sorbet', 'sorrow', 'sort', 'soul', 'soulmate', 'sound', 'soundness', 'soup', 'source', 'sourwood', 'sousaphone', 'south', 'southeast', 'souvenir', 'sovereignty', 'sow', 'soy', 'soybean', 'space', 'spacing', 'spade', 'spaghetti', 'span', 'spandex', 'spank', 'spark', 'sparrow', 'spasm', 'speaker', 'speakerphone', 'speaking', 'spear', 'spec', 'special', 'specialist', 'specialty', 'species', 'specification', 'spectacle', 'spectacles', 'spectrograph', 'spectrum', 'speculation', 'speech', 'speed', 'speedboat', 'spell', 'spelling', 'spelt', 'spending', 'sphere', 'sphynx', 'spice', 'spider', 'spike', 'spill', 'spinach', 'spine', 'spiral', 'spirit', 'spiritual', 'spirituality', 'spit', 'spite', 'spleen', 'splendor', 'split', 'spokesman', 'spokeswoman', 'sponge', 'sponsor', 'sponsorship', 'spool', 'spoon', 'sport', 'sportsman', 'spot', 'spotlight', 'spouse', 'spray', 'spread', 'spreadsheet', 'spree', 'spring', 'sprinter', 'sprout', 'spruce', 'spume', 'spur', 'spy', 'spyglass', 'square', 'squash', 'squatter', 'squeegee', 'squid', 'squirrel', 'stab', 'stability', 'stable', 'stack', 'stacking', 'stadium', 'staff', 'stag', 'stage', 'stain', 'stair', 'staircase', 'stake', 'stalk', 'stall', 'stallion', 'stamen', 'stamina', 'stamp', 'stance', 'stand', 'standard', 'standardisation', 'standardization', 'standing', 'standoff', 'standpoint', 'star', 'starboard', 'start', 'starter', 'state', 'statement', 'statin', 'station', 'station-wagon', 'statistic', 'statistics', 'statue', 'status', 'statute', 'stay', 'steak', 'stealth', 'steam', 'steamroller', 'steel', 'steeple', 'stem', 'stench', 'stencil', 'step', 'stepping-stone', 'stereo', 'stew', 'steward', 'stick', 'sticker', 'stiletto', 'still', 'stimulation', 'stimulus', 'sting', 'stinger', 'stitch', 'stitcher', 'stock', 'stock-in-trade', 'stockings', 'stole', 'stomach', 'stone', 'stonework', 'stool', 'stop', 'stopsign', 'stopwatch', 'storage', 'store', 'storey', 'storm', 'story', 'story-telling', 'storyboard', 'stove', 'strait', 'strand', 'stranger', 'strap', 'strategy', 'straw', 'strawberry', 'strawman', 'stream', 'street', 'streetcar', 'strength', 'stress', 'stretch', 'strife', 'strike', 'string', 'strip', 'stripe', 'strobe', 'stroke', 'structure', 'struggle', 'stucco', 'stud', 'student', 'studio', 'study', 'stuff', 'stumbling', 'stump', 'stupidity', 'sturgeon', 'style', 'styling', 'stylus', 'sub', 'subcomponent', 'subconscious', 'subcontractor', 'subexpression', 'subgroup', 'subject', 'submarine', 'subprime', 'subroutine', 'subscription', 'subsection', 'subset', 'subsidence', 'subsidiary', 'subsidy', 'substance', 'substitution', 'subtitle', 'suburb', 'subway', 'success', 'suck', 'sucker', 'suede', 'suffocation', 'sugar', 'suggestion', 'suicide', 'suit', 'suitcase', 'suite', 'sulfur', 'sultan', 'sum', 'summary', 'summer', 'summit', 'sun', 'sunbeam', 'sunbonnet', 'sunday', 'sundial', 'sunflower', 'sunglasses', 'sunlamp', 'sunlight', 'sunrise', 'sunroom', 'sunset', 'sunshine', 'superiority', 'supermarket', 'supernatural', 'supervision', 'supervisor', 'supplement', 'supplier', 'supply', 'support', 'supporter', 'suppression', 'supreme', 'surface', 'surfboard', 'surge', 'surgeon', 'surgery', 'surname', 'surplus', 'surprise', 'surround', 'surroundings', 'surrounds', 'survey', 'survival', 'survivor', 'sushi', 'suspect', 'suspenders', 'suspension', 'sustainment', 'SUV', 'swallow', 'swamp', 'swan', 'swath', 'sweat', 'sweater', 'sweatshirt', 'sweatshop', 'sweatsuit', 'sweets', 'swell', 'swim', 'swimming', 'swimsuit', 'swing', 'switch', 'switchboard', 'switching', 'swivel', 'sword', 'swordfight', 'swordfish', 'sycamore', 'sydney', 'symbol', 'symmetry', 'sympathy', 'symptom', 'syndicate', 'syndrome', 'synergy', 'synod', 'synonym', 'synthesis', 'syrup', 'system', 't-shirt', 'tab', 'tabby', 'tabernacle', 'table', 'tablecloth', 'tablet', 'tabletop', 'tachometer', 'tackle', 'tactics', 'tactile', 'tadpole', 'tag', 'tail', 'tailbud', 'tailor', 'tailspin', 'takeover', 'tale', 'talent', 'talk', 'talking', 'tambour', 'tambourine', 'tan', 'tandem', 'tangerine', 'tank', 'tank-top', 'tanker', 'tankful', 'tap', 'tape', 'target', 'task', 'tassel', 'taste', 'tatami', 'tattler', 'tattoo', 'tavern', 'tax', 'taxi', 'taxicab', 'taxpayer', 'tea', 'teacher', 'teaching', 'team', 'teammate', 'tear', 'tech', 'technician', 'technique', 'technologist', 'technology', 'tectonics', 'teen', 'teenager', 'teepee', 'telephone', 'telescreen', 'teletype', 'television', 'tell', 'teller', 'temp', 'temper', 'temperature', 'temple', 'tempo', 'temporariness', 'temporary', 'temptation', 'temptress', 'tenant', 'tendency', 'tender', 'tenement', 'tenet', 'tennis', 'tenor', 'tension', 'tensor', 'tent', 'tentacle', 'tenth', 'tepee', 'term', 'terminal', 'termination', 'terminology', 'terrace', 'terracotta', 'terrapin', 'territory', 'terror', 'terrorism', 'terrorist', 'test', 'testament', 'testimonial', 'testimony', 'testing', 'text', 'textbook', 'textual', 'texture', 'thanks', 'thaw', 'theater', 'theft', 'theism', 'theme', 'theology', 'theory', 'therapist', 'therapy', 'thermals', 'thermometer', 'thesis', 'thickness', 'thief', 'thigh', 'thing', 'thinking', 'thirst', 'thistle', 'thong', 'thongs', 'thorn', 'thought', 'thousand', 'thread', 'threat', 'threshold', 'thrift', 'thrill', 'throat', 'thromboxane', 'throne', 'thrush', 'thrust', 'thug', 'thumb', 'thump', 'thunder', 'thunderbolt', 'thunderhead', 'thunderstorm', 'thyme', 'tiara', 'tic', 'ticket', 'tide', 'tie', 'tiger', 'tights', 'tile', 'till', 'tilt', 'timbale', 'timber', 'time', 'timeline', 'timeout', 'timer', 'timetable', 'timing', 'timpani', 'tin', 'tinderbox', 'tinkle', 'tintype', 'tip', 'tire', 'tissue', 'titanium', 'title', 'toad', 'toast', 'tobacco', 'today', 'toe', 'toenail', 'tog', 'toga', 'toilet', 'tolerance', 'tolerant', 'toll', 'tom-tom', 'tomato', 'tomb', 'tomography', 'tomorrow', 'ton', 'tonality', 'tone', 'tongue', 'tonic', 'tonight', 'tool', 'toot', 'tooth', 'toothbrush', 'toothpaste', 'toothpick', 'top', 'top-hat', 'topic', 'topsail', 'toque', 'toreador', 'tornado', 'torso', 'tortellini', 'tortoise', 'tosser', 'total', 'tote', 'touch', 'tough-guy', 'tour', 'tourism', 'tourist', 'tournament', 'tow-truck', 'towel', 'tower', 'town', 'townhouse', 'township', 'toy', 'trace', 'trachoma', 'track', 'tracking', 'tracksuit', 'tract', 'tractor', 'trade', 'trader', 'trading', 'tradition', 'traditionalism', 'traffic', 'trafficker', 'tragedy', 'trail', 'trailer', 'trailpatrol', 'train', 'trainer', 'training', 'trait', 'tram', 'tramp', 'trance', 'transaction', 'transcript', 'transfer', 'transformation', 'transit', 'transition', 'translation', 'transmission', 'transom', 'transparency', 'transplantation', 'transport', 'transportation', 'trap', 'trapdoor', 'trapezium', 'trapezoid', 'trash', 'travel', 'traveler', 'tray', 'treasure', 'treasury', 'treat', 'treatment', 'treaty', 'tree', 'trek', 'trellis', 'tremor', 'trench', 'trend', 'triad', 'trial', 'triangle', 'tribe', 'tributary', 'trick', 'trigger', 'trigonometry', 'trillion', 'trim', 'trinket', 'trip', 'tripod', 'tritone', 'triumph', 'trolley', 'trombone', 'troop', 'trooper', 'trophy', 'trouble', 'trousers', 'trout', 'trove', 'trowel', 'truck', 'trumpet', 'trunk', 'trust', 'trustee', 'truth', 'try', 'tsunami', 'tub', 'tuba', 'tube', 'tug', 'tugboat', 'tuition', 'tulip', 'tummy', 'tuna', 'tune', 'tune-up', 'tunic', 'tunnel', 'turban', 'turf', 'turkey', 'turn', 'turning', 'turnip', 'turnover', 'turnstile', 'turret', 'turtle', 'tusk', 'tussle', 'tutu', 'tuxedo', 'TV', 'tweet', 'twig', 'twilight', 'twine', 'twins', 'twist', 'twister', 'twitter', 'type', 'typeface', 'typewriter', 'typhoon', 'ukulele', 'ultimatum', 'umbrella', 'unblinking', 'uncertainty', 'uncle', 'underclothes', 'underestimate', 'underground', 'underneath', 'underpants', 'underpass', 'undershirt', 'understanding', 'understatement', 'undertaker', 'underwear', 'underweight', 'underwire', 'underwriting', 'unemployment', 'unibody', 'uniform', 'uniformity', 'union', 'unique', 'unit', 'unity', 'universe', 'university', 'update', 'upgrade', 'uplift', 'upper', 'upstairs', 'upward', 'urge', 'urgency', 'urn', 'usage', 'use', 'user', 'usher', 'usual', 'utensil', 'utilisation', 'utility', 'utilization', 'vacation', 'vaccine', 'vacuum', 'vagrant', 'valance', 'valentine', 'validate', 'validity', 'valley', 'valuable', 'value', 'vampire', 'van', 'vanadyl', 'vane', 'vanity', 'variability', 'variable', 'variant', 'variation', 'variety', 'vascular', 'vase', 'vault', 'vaulting', 'veal', 'vector', 'vegetable', 'vegetarian', 'vegetarianism', 'vegetation', 'vehicle', 'veil', 'vein', 'veldt', 'vellum', 'velocity', 'velodrome', 'velvet', 'vendor', 'veneer', 'vengeance', 'venom', 'venti', 'venture', 'venue', 'veranda', 'verb', 'verdict', 'verification', 'vermicelli', 'vernacular', 'verse', 'version', 'vertigo', 'verve', 'vessel', 'vest', 'vestment', 'vet', 'veteran', 'veterinarian', 'veto', 'viability', 'vibe', 'vibraphone', 'vibration', 'vibrissae', 'vice', 'vicinity', 'victim', 'victory', 'video', 'view', 'viewer', 'villa', 'village', 'vine', 'vineyard', 'vintage', 'vintner', 'vinyl', 'viola', 'violation', 'violence', 'violet', 'violin', 'virginal', 'virtue', 'virus', 'visa', 'viscose', 'vise', 'vision', 'visit', 'visitor', 'visor', 'vista', 'visual', 'vitality', 'vitro', 'vivo', 'vixen', 'vodka', 'vogue', 'voice', 'void', 'vol', 'volatility', 'volcano', 'volleyball', 'volume', 'volunteer', 'volunteering', 'vomit', 'vote', 'voter', 'voting', 'voyage', 'vulture', 'wad', 'wafer', 'waffle', 'wage', 'wagon', 'waist', 'waistband', 'wait', 'waiter', 'waiting', 'waitress', 'waiver', 'wake', 'walk', 'walker', 'walking', 'walkway', 'wall', 'wallaby', 'wallet', 'walnut', 'walrus', 'wampum', 'wannabe', 'want', 'war', 'warden', 'wardrobe', 'warfare', 'warlock', 'warlord', 'warm-up', 'warming', 'warmth', 'warning', 'warrant', 'warrior', 'wash', 'washbasin', 'washcloth', 'washer', 'washtub', 'wasp', 'waste', 'wastebasket', 'wasting', 'watch', 'watcher', 'watchmaker', 'water', 'waterbed', 'waterfall', 'waterfront', 'waterskiing', 'waterspout', 'waterwheel', 'wave', 'waveform', 'wax', 'way', 'weakness', 'wealth', 'weapon', 'wear', 'weasel', 'weather', 'web', 'webinar', 'webmail', 'webpage', 'website', 'wedding', 'wedge', 'weed', 'weeder', 'weedkiller', 'week', 'weekend', 'weekender', 'weight', 'weird', 'welcome', 'welfare', 'well', 'well-being', 'west', 'western', 'wet-bar', 'wetland', 'wetsuit', 'whack', 'whale', 'wharf', 'wheat', 'wheel', 'whip', 'whirlpool', 'whirlwind', 'whisker', 'whiskey', 'whisper', 'whistle', 'white', 'whole', 'wholesale', 'wholesaler', 'whorl', 'wick', 'widget', 'widow', 'width', 'wife', 'wifi', 'wilderness', 'wildlife', 'will', 'willingness', 'willow', 'win', 'wind', 'wind-chime', 'windage', 'window', 'windscreen', 'windshield', 'wine', 'winery', 'wing', 'wingman', 'wingtip', 'wink', 'winner', 'winter', 'wire', 'wiretap', 'wiring', 'wisdom', 'wiseguy', 'wish', 'wisteria', 'wit', 'witch', 'witch-hunt', 'withdrawal', 'witness', 'wolf', 'woman', 'wombat', 'wonder', 'wont', 'wood', 'woodland', 'woodshed', 'woodwind', 'wool', 'woolens', 'word', 'wording', 'work', 'workbench', 'worker', 'workforce', 'workhorse', 'working', 'workout', 'workplace', 'workshop', 'world', 'worm', 'worry', 'worth', 'wound', 'wrap', 'wraparound', 'wrapping', 'wreck', 'wrecker', 'wren', 'wrench', 'wrestler', 'wrinkle', 'wrist', 'writer', 'writing', 'wrong', 'xylophone', 'yacht', 'yahoo', 'yak', 'yam', 'yang', 'yard', 'yarn', 'yawl', 'year', 'yeast', 'yellow', 'yesterday', 'yew', 'yin', 'yoga', 'yogurt', 'yoke', 'young', 'youngster', 'yourself', 'youth', 'yoyo', 'yurt', 'zampone', 'zebra', 'zebrafish', 'zen', 'zephyr', 'zero', 'ziggurat', 'zinc', 'zipper', 'zither', 'zombie', 'zone', 'zoo', 'zoologist', 'zoology', 'zoot-suit', 'zucchini']
-adverbs = ['abnormally', 'abruptly', 'absently', 'accidentally', 'accusingly', 'actually', 'adventurously', 'adversely', 'almost', 'always', 'amazingly', 'angrily', 'anxiously', 'arrogantly', 'awkwardly', 'aback', 'abandonedly', 'abashedly', 'abeam', 'abhorrently', 'abidingly', 'abloom', 'ably', 'aboard', 'abominably', 'aboriginally', 'about', 'above', 'abroad', 'absentmindedly', 'absolutely', 'absorbedly', 'abstractedly', 'abstractly', 'absurdly', 'abundantly', 'aburst', 'academically', 'accentually', 'accessibly', 'accessorily', 'accordingly', 'alarmedly', 'accountably', 'accurately', 'accusatively', 'acoustically', 'acquisitively', 'accusatorially', 'acrimoniously', 'across', 'acrostically', 'actively', 'acutely', 'adaptly', 'additionally', 'adequately', 'adhesively', 'adjacently', 'adjectively', 'adjunctly', 'admirably', 'admittedly', 'adorably', 'adoringly', 'adverbially', 'advisably', 'affectedly', 'afresh', 'after', 'again', 'agonizingly', 'agreeably', 'aggravatingly', 'all', 'along', 'already', 'also', 'afterward', 'aggressively', 'ago', 'ahead', 'alike', 'allegedly', 'alone', 'aloud', 'alright', 'alternatively', 'altogether', 'annually', 'anyhow', 'anymore', 'anyway', 'anywhere', 'apart', 'apparently', 'appropriately', 'approximately', 'arguably', 'ashore', 'aside', 'astray', 'automatically', 'away', 'awhile', 'amblingly', 'amorously', 'amply', 'analogically', 'analytically', 'anatomically', 'ancestrally', 'anciently', 'angelically', 'angularly', 'animatedly', 'any', 'aptly', 'astonishedly', 'astonishingly', 'astringently', 'asunder', 'atmostphereically', 'atomically', 'attributively', 'audaciously', 'audibly', 'authentically', 'auxiliarly', 'aversely', 'awfully', 'axially', 'badly', 'bashfully', 'beautifully', 'bitterly', 'bleakly', 'blindly', 'blissfully', 'boldly', 'bravely', 'briefly', 'brightly', 'briskly', 'broadly', 'busily', 'babyishly', 'back', 'backstage', 'backward', 'backwardly', 'bacterially', 'baldly', 'balmily', 'bang', 'barbarously', 'bareback', 'barely', 'barometrically', 'basely', 'basically', 'beamingly', 'becomingly', 'befittingly', 'before', 'beforehand', 'behaviorally', 'belatedly', 'boringly', 'botanically', 'beggarly', 'behind', 'being', 'belligerently', 'believably', 'below', 'beneath', 'beneficially', 'benignly', 'besides', 'best', 'better', 'beyond', 'bias', 'biblically', 'biologically', 'biennially', 'bihourly', 'bilaterally', 'billowingly', 'bimonthly', 'bindingly', 'binocularly', 'bitingly', 'biweekly', 'black', 'blamelessly', 'blandly', 'begrudgingly', 'bi-monthly', 'bizarrely', 'landly', 'blankly', 'blatantly', 'blazingly', 'blessedly', 'blindingly', 'blisteringly', 'blithely', 'bluntly', 'brazenly', 'breathlessly', 'breathtakingly', 'brilliantly', 'brutally', 'blasphemously', 'bloody', 'blooming', 'bluely', 'blushingly', 'boastfully', 'boastingly', 'bodily', 'boiling', 'boilingly', 'boisterously', 'bonnily', 'bouncingly', 'boyishly', 'brag', 'braggingly', 'brief', 'bright', 'broadcast', 'brokenly', 'brotherly', 'bulkily', 'burdensomely', 'burning', 'buzzingly', 'by', 'calmly', 'carefully', 'carelessly', 'cautiously', 'certainly', 'cheerfully', 'clearly', 'cleverly', 'closely', 'coaxingly', 'commonly', 'continually', 'coolly', 'correctly', 'courageously', 'crossly', 'cruelly', 'curiously', 'calmingly', 'candidly', 'candescently', 'cankeredly', 'cantankerously', 'cannily', 'capably', 'capitally', 'capaciously', 'captivatingly', 'caringly', 'carnally', 'carousingly', 'cartographically', 'casually', 'catechetically', 'categorically', 'catholicly', 'causally', 'causeless', 'caustically', 'cavalierly', 'celestially', 'centennially', 'centrally', 'cerebrally', 'ceremonially', 'ceremoniously', 'certain', 'chance', 'chanceably', 'changeably', 'chaotically', 'characteristically', 'charitably', 'charmingly', 'chastely', 'cheap', 'cheaply', 'cheerily', 'cheeringly', 'cheerly', 'chemically', 'chiefly', 'childishly', 'childly', 'chirpingly', 'chivalrously', 'choicely', 'chorally', 'christianly', 'chromatically', 'churlishly', 'circularly', 'classically', 'cleanly', 'clinically', 'clockwise', 'coincidentally', 'collectively', 'comfortably', 'comparatively', 'competitively', 'completely', 'comprehensively', 'conceivably', 'conclusively', 'concurrently', 'confidently', 'consciously', 'consecutively', 'consequently', 'conservatively', 'considerably', 'consistently', 'conspicuously', 'constantly', 'continuously', 'conveniently', 'conversely', 'convincingly', 'correspondingly', 'creatively', 'criminally', 'critically', 'crucially', 'currently', 'clammily', 'clancularly', 'clashingly', 'clairvoyantly', 'clemently', 'clatteringly', 'cleanlily', 'clear', 'cloudily', 'clumsily', 'clusteringly', 'coarsely', 'cogently', 'coequally', 'cognizably', 'coherently', 'colorfully', 'coincidently', 'cold', 'coldly', 'collect', 'collectedly', 'comely', 'comically', 'commandingly', 'commercially', 'compactedly', 'comparably', 'compassionately', 'competently', 'complacently', 'compliantly', 'conscientiously', 'considerately', 'craftily', 'crazily', 'credibly', 'credulously', 'creepingly', 'crescendo', 'cretaceously', 'crisply', 'crookedly', 'crudely', 'cryptically', 'culinarily', 'culturally', 'cunningly', 'curtly', 'customarily', 'cynically', 'daily', 'daintily', 'daringly', 'dearly', 'deceivingly', 'deeply', 'deliberately', 'delightfully', 'desperately', 'determinedly', 'diligently', 'doubtfully', 'dreamily', 'dynamically', 'dyingly', 'dutifully', 'duskily', 'durably', 'duly', 'dully', 'dubiously', 'dryly', 'drunkenly', 'drudgingly', 'drowsily', 'droppingly', 'dropigly', 'drearily', 'dreamingly', 'dreadingly', 'dreadfully', 'dramatically', 'downward', 'downstream', 'downstairs', 'downright', 'downhill', 'down', 'doubtless', 'doubly', 'double', 'dorsally', 'domestically', 'dogmatically', 'doctrinally', 'doctorally', 'disrespectfully', 'dishonestly', 'discreetly', 'discourteously', 'discouragingly', 'discontentedly', 'disbelievingly', 'disarmingly', 'disapprovingly', 'disagreeably', 'dirty', 'dirtily', 'directly', 'direct', 'diplomatically', 'dingily', 'dimply', 'digressively', 'differingly', 'differently', 'differentially', 'diatonically', 'diametrically', 'dialectically', 'diagonally', 'detestably', 'destructively', 'despondently', 'despairingly', 'deservedly', 'depressingly', 'deprecatingly', 'dependably', 'demonstratively', 'demissily', 'demandingly', 'deliriously', 'delightedly', 'deliciously', 'delicately', 'delectably', 'delayingly', 'dejectedly', 'degradingly', 'degenerately', 'defly', 'definitively', 'definitely', 'deferentially', 'defensively', 'deep', 'deductively', 'deducibly', 'dedicatedly', 'decussately', 'decretorily', 'decreasingly', 'decorously', 'decoratively', 'declaratively', 'decimally', 'decieiveably', 'decidedly', 'deceitfully', 'debonairly', 'debauchedly', 'debatingly', 'debatefully', 'deaththy', 'dear', 'deafly', 'deadly', 'dead', 'dazzlingly', 'dashingly', 'dartingly', 'darkly', 'dangerously', 'dancingly', 'damply', 'damnably', 'daftly', 'dabbingly', 'eagerly', 'easily', 'elegantly', 'energetically', 'enormously', 'equally', 'especially', 'even', 'eventually', 'exactly', 'excitedly', 'extremely', 'extraordinarily', 'extensively', 'exquisitely', 'expressly', 'expressively', 'explicitly', 'expertly', 'expectantly', 'expansively', 'exclusively', 'excessively', 'exceptionally', 'excellently', 'exceedingly', 'exasperatingly', 'exaggeratedly', 'evidently', 'evidentally', 'everywhere', 'evermore', 'ever', 'evenly', 'evasively', 'euphorically', 'ethically', 'eternally', 'estimably', 'essentially', 'esoterically', 'erroneously', 'erratically', 'erotically', 'ergonomically', 'erectly', 'equivocally', 'equivalently', 'equitably', 'episcopally', 'epidemically', 'epicurely', 'environmentally', 'enviously', 'entirely', 'enticingly', 'enthusiastically', 'enthrallingly', 'entertainingly', 'enterprisingly', 'enquiringly', 'enough', 'enjoyably', 'engagingly', 'engagedly', 'endwise', 'endways', 'enduringly', 'endurably', 'endlessly', 'endearingly', 'endearedly', 'encroachingly', 'encouragingly', 'enchantingly', 'emptily', 'emphatically', 'empathetically', 'emotionlessly', 'emotionally', 'eminently', 'embitteredly', 'embarrassedly', 'elvishly', 'elusively', 'elsewise', 'elsewhere', 'else', 'eloquently', 'elliptically', 'elfishly', 'elementally', 'electronically', 'electrically', 'electively', 'elatedly', 'elastically', 'either', 'eighthly', 'egregiously', 'egotistically', 'eft', 'effortlessly', 'efficiently', 'efficaciously', 'effervescently', 'effectuously', 'effectually', 'effectively', 'eerily', 'educationally', 'editorially', 'edgingly', 'edgewise', 'edgeways', 'ecstatically', 'economically', 'eclectically', 'ecclesiastically', 'eccentrically', 'easy', 'eastwards', 'eastwardly', 'eastward', 'easterly', 'east', 'earthwards', 'earthward', 'earthly', 'earsplittingly', 'earnestly', 'early', 'eachwhere', 'each', 'fairly', 'famously', 'far', 'fast', 'fatally', 'ferociously', 'fervently', 'fiercely', 'fondly', 'foolishly', 'fortunately', 'frankly', 'frantically', 'freely', 'frightfully', 'fully', 'furiously', 'fussily', 'furtively', 'furthest', 'furthermore', 'further', 'fundamentally', 'functionally', 'fumingly', 'fumblingly', 'fulsomely', 'full', 'frustratedly', 'frumpishly', 'frumpily', 'fruitlessly', 'fruitfully', 'frugally', 'frozenly', 'frowningly', 'frothily', 'frostily', 'frontwards', 'frontally', 'frolicsomely', 'frolicly', 'frivolously', 'friskily', 'frigidly', 'frightenedly', 'friendly', 'friday', 'fretful', 'freshly', 'fresh', 'frequently', 'freezingly', 'free', 'freakishly', 'fraudulently', 'fragrantly', 'fragilely', 'fractiously', 'fractionally', 'foxily', 'fourthly', 'fourfold', 'forward', 'fortnightly', 'forthwith', 'forth', 'formidably', 'formerly', 'formally', 'forlornly', 'forgetfully', 'forever', 'forebodigly', 'forcibly', 'forcefully', 'forbiddenly', 'focally', 'foamingly', 'fluidly', 'fluffily', 'fluently', 'florally', 'floatingly', 'flittingly', 'flirtatiously', 'flimsily', 'fleetly', 'fleetingly', 'flawlessly', 'flauntingly', 'flatteringly', 'flatly', 'flat', 'flashingly', 'flashily', 'flaringly', 'flamingly', 'flakily', 'flagrantly', 'fixedly', 'fixatedly', 'fivefold', 'fittingly', 'fitly', 'firstly', 'firsthand', 'first', 'firmly', 'finitely', 'finely', 'fine', 'financially', 'finally', 'figuratively', 'figurately', 'fightingly', 'fifthly', 'fiducially', 'fickly', 'feverously', 'feudally', 'fetisely', 'festally', 'femininely', 'feelingly', 'feebly', 'federally', 'fearfully', 'fawningly', 'favoredly', 'favorably', 'fatly', 'fastly', 'fashionably', 'farthest', 'farther', 'fantastically', 'familiarly', 'falsely', 'fallibly', 'faithfully', 'fair', 'faintly', 'faintheartedly', 'fadedly', 'factually', 'facially', 'fabulously', 'generally', 'generously', 'gently', 'gladly', 'gracefully', 'gratefully', 'greatly', 'greedily', 'gymnastically', 'gushingly', 'gurglingly', 'gullibly', 'guiltlessly', 'guiltily', 'guidinly', 'gruntingly', 'grumpily', 'growlingly', 'grotesquely', 'grossly', 'grimly', 'great', 'gravely', 'gratingly', 'gratifyingly', 'graphically', 'granularly', 'grandly', 'grandiosely', 'grammatically', 'gradually', 'graciously', 'gracelessly', 'goutily', 'gorgeously', 'goofily', 'good', 'goadingly', 'gnashingly', 'gluttonously', 'glumly', 'glowingly', 'gloweringly', 'glossily', 'gloriously', 'gloopily', 'gloomily', 'globally', 'gloatingly', 'glitteringly', 'glisteringly', 'glintingly', 'glidingly', 'gleefully', 'glassily', 'glaringly', 'glancingly', 'glamorously', 'glacially', 'girlishly', 'gingerly', 'gigglingly', 'gigantically', 'giddily', 'ghostly', 'ghastly', 'germanely', 'geometrically', 'geologically', 'geographically', 'geocentrically', 'genuinely', 'genteelly', 'genially', 'genetically', 'generically', 'gelidly', 'gayly', 'gawkishly', 'gaudily', 'gatewise', 'gaspingly', 'garrulously', 'garishly', 'gamely', 'gallantly', 'gainlessly', 'gainfully', 'gaily', 'gaddingly', 'happily', 'hard', 'harshly', 'hastily', 'heartily', 'heavily', 'helpfully', 'helplessly', 'here', 'highly', 'honestly', 'hopelessly', 'hungrily', 'hurriedly', 'hysterically', 'hypothetically', 'hypocritically', 'hypocritely', 'hypnotically', 'hyperbolically', 'hyperactively', 'huskily', 'hushedly', 'hurtfully', 'humorously', 'humiliatingly', 'humbly', 'humanly', 'humanely', 'hugely', 'huffingly', 'howso', 'however', 'hoveringly', 'hourly', 'hotly', 'hostilely', 'hospitably', 'horrifyingly', 'horrifically', 'horridly', 'horribly', 'horizontally', 'hopingly', 'hopefully', 'honorably', 'honest', 'homewards', 'homeward', 'homeopathically', 'homely', 'homelily', 'home', 'holily', 'hoggishly', 'hobbingly', 'hoarsely', 'hitherto', 'historically', 'hissingly', 'hintingly', 'hilariously', 'higher', 'high', 'hieroglyphically', 'hideously', 'hiddenly', 'hesitatingly', 'hermetically', 'hereon', 'hereinto', 'hereinafter', 'herein', 'hereby', 'hereablout', 'henceforth', 'hence', 'hellward', 'hellishly', 'heinously', 'heftily', 'heedlessly', 'heedfully', 'hedonistically', 'hectically', 'heavy', 'heavenly', 'heatedly', 'heartlessly', 'heartedly', 'hearlingly', 'healthily', 'headlong', 'headily', 'hazily', 'hauntingly', 'hauntedly', 'haughtily', 'hatefully', 'harmoniously', 'harmonially', 'harmlessly', 'hardly', 'harder', 'haplessly', 'haphazardly', 'handsomely', 'handily', 'haltingly', 'halfway', 'half', 'haggishly', 'haggardly', 'habitually', 'immediately', 'inadequately', 'increasingly', 'innocently', 'inquisitively', 'instantly', 'intensely', 'interestingly', 'inwardly', 'irritably', 'isolatedly', 'irritatingly', 'irrevocably', 'irreverently', 'irresponsibly', 'irresolutely', 'irregularly', 'irrationally', 'ironically', 'irately', 'inwards', 'inward', 'invariably', 'intuitively', 'introvertedly', 'intrinsically', 'intricately', 'intimately', 'internationally', 'internally', 'intermittently', 'interchangeably', 'intently', 'intentionally', 'intendedly', 'intelligibly', 'intelligently', 'intellectually', 'instinctively', 'instead', 'inspiringly', 'inside', 'insecurely', 'insatiably', 'initially', 'inherently', 'infrequently', 'informally', 'infinitely', 'inexplicably', 'inevitably', 'ineffectively', 'industrially', 'indoors', 'individually', 'indirectly', 'indignantly', 'indifferently', 'indicatively', 'indeterminedly', 'independently', 'indefinitely', 'indeed', 'indecisively', 'indecently', 'indebtedly', 'incurably', 'incrementally', 'incredulously', 'incredibly', 'incorrigibly', 'incorrectly', 'inconveniently', 'inconsolably', 'inconsiderately', 'inconsequently', 'incompletely', 'incompetently', 'incoherently', 'inclusively', 'incitingly', 'incidentally', 'incessantly', 'incautiously', 'incapably', 'inaudibly', 'inattentively', 'inasmuch', 'inarguably', 'inaptly', 'inappropriately', 'inadvertently', 'inactively', 'inaccurately', 'in', 'imputably', 'impurely', 'impulsively', 'imprudently', 'improvisationally', 'improperly', 'improbably', 'impressively', 'impressionably', 'imprecisely', 'impossibly', 'imposingly', 'importunely', 'importantly', 'impolitely', 'implorigly', 'impliedly', 'implicitly', 'implausivly', 'impishly', 'impetuously', 'impersonally', 'imperfectly', 'imperceptibly', 'imperatively', 'impeccably', 'impatiently', 'impartially', 'immovably', 'immorally', 'imminently', 'immensely', 'immeasurably', 'immaturely', 'immaculately', 'imitatively', 'imaginatively', 'illustratively', 'illusively', 'illogically', 'illicitly', 'illegibly', 'illegally', 'ignorantly', 'ignobly', 'idolizingly', 'idly', 'idiotically', 'identically', 'ideally', 'idealistically', 'icily', 'ichily', 'iambically', 'jealously', 'jovially', 'joyfully', 'joyously', 'jubilantly', 'justly', 'justifiedly', 'just', 'juridically', 'jumpily', 'jump', 'jumblingly', 'juicily', 'judiciously', 'judicially', 'judgmentally', 'judaically', 'joylessly', 'journalistically', 'joshingly', 'joltingly', 'jolly', 'jollily', 'jokingly', 'jointly', 'jocularly', 'jinglingly', 'jestingly', 'jerkily', 'jejunely', 'jeeringly', 'jazzily', 'jauntily', 'jarringly', 'jantily', 'janglingly', 'jaggedly', 'jadedly', 'jabberingly', 'keenly', 'kiddingly', 'kindly', 'knavishly', 'knowingly', 'knowledgeably', 'koranically', 'kookily', 'knowably', 'knottily', 'knobbily', 'knitwise', 'knightly', 'kneelingly', 'kittenishly', 'kissably', 'kinkily', 'kingly', 'kinetically', 'kinesthetically', 'kindheartedly', 'kinda', 'kickingly', 'kawaiily', 'karmically', 'kaleidoscopically', 'lazily', 'less', 'lightly', 'likely', 'lively', 'loftily', 'longingly', 'loosely', 'loudly', 'lovingly', 'loyally', 'lyrically', 'lyingly', 'luxuriously', 'lustrelessly', 'lustily', 'lustfully', 'lushly', 'lusciously', 'luminously', 'lumberingly', 'lullingly', 'lukewarmly', 'ludicrously', 'luckily', 'luciferously', 'lucidly', 'lowly', 'lowlily', 'loweringly', 'lower', 'low', 'louder', 'loud', 'lots', 'lot', 'lostly', 'losingly', 'lopsidedly', 'longwise', 'longly', 'longest', 'long', 'lonesomely', 'logically', 'locally', 'loathingly', 'livingly', 'lividly', 'livelily', 'live', 'little', 'lithely', 'literally', 'listlessly', 'lispingly', 'lispily', 'liquidly', 'linguistically', 'lingually', 'lingeringly', 'linearly', 'lineally', 'limply', 'limpingly', 'limpidly', 'limitedly', 'likewise', 'like', 'lightheartedly', 'lightheadedly', 'lightfootedly', 'lifeless', 'licitly', 'licentiously', 'libelously', 'lexically', 'lewdly', 'levelly', 'lethargically', 'lethally', 'lerringly', 'leniently', 'lengthwise', 'lengthily', 'leisurely', 'leisurably', 'legibly', 'legally', 'legalistically', 'leftwardly', 'leftward', 'left', 'leeward', 'leastwise', 'leastways', 'leapingly', 'leanly', 'leadingly', 'laxly', 'lawlessly', 'lawfully', 'lavishly', 'laughingly', 'laughably', 'lauditorialy', 'laudably', 'latterly', 'laterally', 'later', 'latently', 'lately', 'late', 'lastly', 'lastingly', 'last', 'lasciviousluy', 'largely', 'large', 'lankly', 'languishingly', 'languidly', 'landwards', 'landward', 'lamentingly', 'lamentably', 'laically', 'lagly', 'laggingly', 'ladylike', 'lacteally', 'laconically', 'lacklustrely', 'lackadaisically', 'labouredly', 'laboriously', 'labially', 'madly', 'majestically', 'meaningfully', 'mechanically', 'merrily', 'miserably', 'mockingly', 'more', 'mortally', 'mysteriously', 'mutually', 'musically', 'mostly', 'most', 'moreover', 'morbidly', 'morally', 'monstrously', 'monstrous', 'monitorially', 'monastically', 'momentarily', 'molecularly', 'modestly', 'modernly', 'moderately', 'modally', 'mixtly', 'mistrustingly', 'mistily', 'mistakingly', 'mistakenly', 'miraculously', 'ministerially', 'minionly', 'minimally', 'mingledly', 'mindlessly', 'mincingly', 'mimically', 'milkily', 'militarily', 'mildly', 'mighty', 'mightily', 'midweek', 'midway', 'midst', 'midships', 'microscopically', 'metrically', 'meticulously', 'methodically', 'metaphysically', 'metaphorically', 'metamerically', 'mesally', 'meritedly', 'meridionally', 'merely', 'mercilessly', 'mercifully', 'mentally', 'menacingly', 'memorably', 'mellowly', 'melancholily', 'meet', 'meekly', 'medicinally', 'medically', 'meddlingly', 'measly', 'meanwhile', 'meantime', 'meanly', 'meagerly', 'maybe', 'maximally', 'maturely', 'matrimonially', 'mathematically', 'maternally', 'materially', 'masterly', 'masterfully', 'massively', 'marvelously', 'martially', 'markedly', 'marginally', 'manywise', 'manually', 'mannerly', 'manifoldly', 'manifestly', 'mangily', 'manfully', 'malignantly', 'maliciously', 'malevolently', 'majorly', 'mainly', 'maidenly', 'magnificently', 'magnetizing', 'magnetically', 'magnanimously', 'magistrally', 'magisterially', 'magically', 'naturally', 'nearly', 'nervously', 'never', 'nicely', 'noisily', 'nutritively', 'nutritiously', 'nutritionally', 'nutly', 'numinously', 'numerously', 'numerically', 'numerally', 'numerably', 'numberlessly', 'noxiously', 'noway', 'now', 'novelly', 'nourishingly', 'nounally', 'noumenally', 'notoriously', 'notionally', 'noticeably', 'noteworthily', 'notedly', 'notarially', 'notably', 'nosily', 'nosely', 'northwestwards', 'northwestwardly', 'northwestward', 'northwards', 'northwardly', 'northward', 'northly', 'northernly', 'northerly', 'northeastwards', 'northeastwardly', 'northeastward', 'northeasterly', 'normatively', 'normally', 'noonly', 'nonzonally', 'nonvertically', 'nonverbally', 'nontrivially', 'nonsocially', 'nonnormally', 'nonfinitely', 'nonchalantly', 'noncausally', 'nominatively', 'nominally', 'noisomely', 'noiselessly', 'nohow', 'noetically', 'nodosely', 'nodally', 'nocturnally', 'nobly', 'nobbily', 'nittily', 'nitpickingly', 'nippingly', 'ninthly', 'nimbly', 'nilpotently', 'nightwards', 'nighttime', 'nightmarishly', 'nightly', 'niftily', 'nibblingly', 'newly', 'newfangly', 'neutrally', 'neurotically', 'neurally', 'nettlingly', 'netherward', 'nepotically', 'neoterically', 'neonatally', 'neologically', 'neolithically', 'neocortically', 'nematically', 'neighborly', 'negotiably', 'negligently', 'neglectingly', 'neglectfully', 'negatively', 'needsly', 'needly', 'needily', 'neatly', 'navigably', 'navally', 'nautically', 'nauseously', 'naughtily', 'naturedly', 'nattily', 'natively', 'nationally', 'natantly', 'nastily', 'nasally', 'narrowly', 'narrowingly', 'narratively', 'narcotically', 'namely', 'namelessly', 'nakedly', 'naively', 'naggingly', 'obediently', 'oddly', 'offensively', 'officially', 'only', 'openly', 'optimistically', 'obeyingly', 'obituarily', 'objectively', 'obligatorily', 'obliquely', 'oblongly', 'obscurely', 'obsequiously', 'observantly', 'obsoletely', 'obtusely', 'obversely', 'obviously', 'occasionally', 'occultly', 'ocularly', 'omnipotently', 'oafishly', 'obiter', 'obnoxiously', 'observingly', 'obstinately', 'odorously', 'offendedly', 'ofttimes', 'onto', 'onwards', 'operosely', 'opportunistically', 'oppositely', 'optically', 'optionally', 'ordinarily', 'ornamentally', 'orthodoxly', 'ostentatiously', 'others', 'outcept', 'outlandishly', 'outrightly', 'outward', 'ovally', 'overbearingly', 'overhighly', 'overly', 'overprotectively', 'oversoon', 'owlishly', 'oathfully', 'obeisantly', 'obligedly', 'obliviously', 'obscenely', 'observably', 'obsessively', 'obstreperously', 'officiously', 'oftentimes', 'oilily', 'onerously', 'online', 'onward', 'opaquely', 'opinionatedly', 'oppressively', 'optimally', 'opulently', 'orally', 'ordinately', 'ornately', 'oscitantly', 'other', 'otherways', 'otherwise', 'outdoors', 'outragedly', 'outside', 'outwardly', 'over', 'overboard', 'overmore', 'overseas', 'overtime', 'overwhelmingly', 'oxymoronically', 'obdurately', 'obligingly', 'obtrusively', 'odiously', 'offhandedly', 'often', 'ominously', 'once', 'ones', 'openhandedly', 'opportunely', 'opposite', 'optatively', 'oracularly', 'organizationally', 'originally', 'ornerily', 'ostensibly', 'othergates', 'otherwhere', 'outerly', 'outrageously', 'outspokenly', 'outwards', 'overall', 'overconfidently', 'overhead', 'overleaf', 'overmuch', 'overside', 'overtly', 'painfully', 'patiently', 'perfectly', 'physically', 'playfully', 'politely', 'poorly', 'potentially', 'powerfully', 'promptly', 'properly', 'proudly', 'punctually', 'partially', 'particularly', 'partly', 'passionately', 'peacefully', 'perhaps', 'periodically', 'permanently', 'personally', 'plainly', 'pleasantly', 'please', 'politically', 'positively', 'possibly', 'practically', 'precisely', 'predictably', 'predominantly', 'preferably', 'prematurely', 'presently', 'presumably', 'pretty', 'previously', 'primarily', 'principally', 'privately', 'proactively', 'probably', 'professionally', 'profoundly', 'progressively', 'prominently', 'psychologically', 'publicly', 'purely', 'purposefully', 'purposely', 'paganly', 'palatably', 'pallidly', 'palmately', 'palterly', 'paltrily', 'papally', 'parabolically', 'paradoxically', 'parallelly', 'paramountly', 'pardonably', 'parentally', 'parenthetically', 'parfitly', 'parliamentarily', 'parochially', 'participantly', 'participially', 'partitively', 'passably', 'passingly', 'past', 'patently', 'patly', 'peculiarly', 'pellmell', 'penally', 'pensively', 'perceptibly', 'permeably', 'perseveringly', 'perspicaciously', 'pettishly', 'philanthropically', 'pickaback', 'piercingly', 'piningly', 'piquantly', 'pithily', 'pitilessly', 'placidly', 'plausibly', 'pleasurably', 'ploddingly', 'plumply', 'poetically', 'politicly', 'porously', 'praisably', 'preparedly', 'pressingly', 'primely', 'princely', 'prissily', 'privily', 'prodigally', 'profanely', 'profitably', 'prophetically', 'prosingly', 'protectively', 'providently', 'proximally', 'pruriently', 'publically', 'puckishly', 'puissantly', 'pungently', 'punitively', 'purposedly', 'pursuantly', 'palely', 'pastorally', 'paternally', 'pausingly', 'peccantly', 'pendently', 'perceptively', 'perishably', 'permissively', 'persistently', 'perspicuously', 'petulantly', 'philosophically', 'piggishly', 'pinnately', 'pitiably', 'pityingly', 'plaguily', 'plenarily', 'pluckily', 'plurally', 'poignantly', 'polewards', 'pompously', 'popishly', 'posingly', 'potently', 'praiseworthily', 'prayerfully', 'prepensely', 'pressly', 'presumedly', 'prevalently', 'priggishly', 'primevally', 'pristinely', 'prodigiously', 'prolifically', 'promisingly', 'propitiously', 'prosperously', 'provisionally', 'prudently', 'pryingly', 'puerilely', 'pulingly', 'punily', 'punitorily', 'puzzlingly', 'painlessly', 'palpably', 'passively', 'patchily', 'peaceably', 'pectorally', 'peevishly', 'pellucidly', 'penitently', 'perilously', 'perkily', 'perpetually', 'persuasively', 'pettily', 'phenomenally', 'picturesquely', 'pinchingly', 'piously', 'piteously', 'pitifully', 'pleadingly', 'pleasingly', 'pointedly', 'popularly', 'poutingly', 'pragmatically', 'pratingly', 'prayingly', 'pregnantly', 'prestigiously', 'prettily', 'primly', 'priorly', 'productively', 'proficiently', 'profusely', 'prolixly', 'pronely', 'prosily', 'proteanly', 'provably', 'prudishly', 'psychically', 'puffingly', 'punishingly', 'quaintly', 'questionably', 'quickly', 'quietly', 'quirkily', 'quizzically', 'quackingly', 'quadrantally', 'quadriennially', 'quadripartitely', 'quaffably', 'quakily', 'qualifiably', 'qualitatively', 'qualmlessly', 'quantifiably', 'quantitively', 'quantumly', 'quarterly', 'quasilinearly', 'quasistatically', 'quaveringly', 'queenly', 'quenchlessly', 'queryingly', 'questioningly', 'questward', 'quinarily', 'quintically', 'quippingly', 'quiveringly', 'quizzingly', 'quotably', 'quackishly', 'quadratically', 'quadrupedally', 'quailingly', 'quakingly', 'qualifiedly', 'quantificationally', 'quaquaversally', 'quartically', 'quasilocally', 'queasily', 'quellingly', 'querimoniously', 'questingly', 'quickeningly', 'quickwittedly', 'quincuncially', 'quinquennially', 'quixotically', 'quotationally', 'quotidianly', 'quadrangularly', 'quadrennially', 'quadruply', 'qualmishly', 'quantically', 'quantitatively', 'quarrelsomely', 'quasiconformally', 'quasiperiodically', 'quaternarily', 'queenlily', 'quenchingly', 'querulously', 'questionlessly', 'quibblingly', 'quincunxially', 'quintessentially', 'quintuply', 'quotatively', 'quranically', 'rapidly', 'rarely', 'ravenously', 'readily', 'really', 'reassuringly', 'recklessly', 'regularly', 'reluctantly', 'repeatedly', 'restfully', 'righteously', 'rightfully', 'roughly', 'rudely', 'racially', 'randomly', 'rationally', 'realistically', 'reasonably', 'recently', 'refreshingly', 'regardless', 'regionally', 'regretfully', 'regrettably', 'relatively', 'relentlessly', 'reliably', 'religiously', 'remarkably', 'remotely', 'repetitively', 'reportedly', 'reputedly', 'resolutely', 'respectfully', 'respectively', 'responsibly', 'retroactively', 'reverently', 'rhetorically', 'rhythmically', 'richly', 'ridiculously', 'rightly', 'rigorously', 'robustly', 'romantically', 'routinely', 'royally', 'ruthlessly', 'rabidly', 'radially', 'radically', 'raggedly', 'rancidly', 'rantingly', 'rashly', 'ravishingly', 'realizingly', 'rearward', 'rectlinearly', 'reflectively', 'refreshfully', 'relaxingly', 'remissly', 'reparably', 'repellingly', 'repiningly', 'reprehensively', 'reprovingly', 'residentially', 'resinously', 'resonantly', 'respectably', 'resplendently', 'restoratively', 'retentively', 'retrospectively', 'reversedly', 'revokingly', 'rhapsodically', 'right', 'riotously', 'risibly', 'roaringly', 'rollickingly', 'romeward', 'ropily', 'rotundly', 'rowdily', 'ruinously', 'ruminantly', 'rushingly', 'radiantly', 'radioactively', 'railingly', 'ramblingly', 'rapaciously', 'rapturously', 'raspingly', 'rawly', 'rearwards', 'rebelliously', 'receptively', 'reclusely', 'recurrently', 'reflexively', 'regimentally', 'remedially', 'remorsefully', 'renewedly', 'repentantly', 'reproachfully', 'repulsively', 'resentfully', 'resignedly', 'resoundingly', 'restively', 'restrictively', 'reticently', 'reunitedly', 'reverentially', 'reversely', 'revoltingly', 'rightward', 'rimosely', 'ripely', 'riskily', 'rompingly', 'rosily', 'roundly', 'routously', 'ruefully', 'rulingly', 'runningly', 'rusticly', 'racily', 'radiately', 'raffishly', 'rakishly', 'rampantly', 'rankly', 'raucously', 'ravingly', 'readably', 'rebukingly', 'reciprocally', 'recognizably', 'redly', 'reflexly', 'regally', 'relativistically', 'relevantly', 'reminiscently', 'remorselessly', 'renownedly', 'repellently', 'reprehensibly', 'reputably', 'reservedly', 'resiliently', 'resourcefully', 'responsively', 'restlessly', 'revengefully', 'reversibly', 'rewardingly', 'ridgingly', 'rigidly', 'ringingly', 'ripplingly', 'ritually', 'roguishly', 'romanticly', 'roomily', 'rottenly', 'rousingly', 'rovingly', 'ruddily', 'ruggedly', 'rumblingly', 'rurally', 'rustily', 'sadly', 'safely', 'scarcely', 'searchingly', 'seemingly', 'seldom', 'selfishly', 'seriously', 'shakily', 'sharply', 'sheepishly', 'shrilly', 'shyly', 'silently', 'sleepily', 'slowly', 'smoothly', 'softly', 'solemnly', 'sometimes', 'soon', 'speedily', 'stealthily', 'sternly', 'strictly', 'stubbornly', 'stupidly', 'suddenly', 'supposedly', 'surprisingly', 'suspiciously', 'sweetly', 'swiftly', 'sympathetically', 'seamlessly', 'secondly', 'secretly', 'securely', 'separately', 'severely', 'shortly', 'significantly', 'similarly', 'simply', 'simultaneously', 'sincerely', 'slightly', 'socially', 'solely', 'someday', 'specially', 'specifically', 'steadily', 'still', 'strategically', 'strongly', 'subsequently', 'substantially', 'successfully', 'sufficiently', 'summarily', 'superficially', 'surely', 'sabbathly', 'sacramentally', 'sacrilegiously', 'saddleback', 'sagely', 'saltly', 'salutatorily', 'same', 'sanctimoniously', 'sanely', 'sappily', 'sardonically', 'sartorially', 'satirically', 'saturatedly', 'savagely', 'savourly', 'scalably', 'scamperingly', 'scantily', 'scarifyingly', 'schemingly', 'schmaltzily', 'schoolward', 'scintillatingly', 'scoffingly', 'scornfully', 'scraggily', 'screakily', 'scripturally', 'scrumptiously', 'sculpturally', 'seasonably', 'seawards', 'secularly', 'seedily', 'seethingly', 'segregatively', 'selectionally', 'selfconsciously', 'selflessly', 'semblably', 'semiannually', 'semidiurnally', 'semioccasionally', 'semiotically', 'semiseriously', 'semisystematically', 'sensationally', 'sensitively', 'sensorily', 'sentimentally', 'septentrionally', 'sequentially', 'serenely', 'seriocomically', 'serologically', 'seventhly', 'shadily', 'shakenly', 'shallowly', 'shamefacedly', 'shamingly', 'shiftily', 'shimmeringly', 'shipward', 'shitfully', 'shoddily', 'shortsightedly', 'showily', 'shriekingly', 'shudderingly', 'sibilantly', 'sikerly', 'silkenly', 'silly', 'sinfully', 'singularly', 'sinkward', 'sinusoidally', 'sixthly', 'sizably', 'sizzlingly', 'skewly', 'skillfully', 'skinnily', 'skulkingly', 'slackly', 'slammingly', 'slantly', 'slashingly', 'slaughterously', 'sleeplessly', 'slickly', 'slidingly', 'slily', 'slipperily', 'slipshodly', 'sloppily', 'slothfully', 'slumberously', 'smokelessly', 'spiritually', 'spitishly', 'stilly', 'suspectly', 'tensely', 'terribly', 'thankfully', 'thoroughly', 'thoughtfully', 'tightly', 'tomorrow', 'tonight', 'too', 'tremendously', 'truly', 'truthfully', 'typically', 'twittingly', 'twitchingly', 'twitchily', 'twistedly', 'twirlingly', 'twinklingly', 'twice', 'twangily', 'tutorially', 'turgidly', 'turbulently', 'turbidly', 'tunelessly', 'tunefully', 'tumultuously', 'tumidly', 'tuggingly', 'trustworthily', 'trustingly', 'trustily', 'trustfully', 'truculently', 'truantly', 'troubledly', 'tropically', 'trivially', 'triumphantly', 'tritely', 'trippingly', 'trimly', 'trillingly', 'trickily', 'triangularly', 'trepidly', 'trenchantly', 'tremulously', 'tremblingly', 'trebly', 'treatably', 'treasonously', 'treasonably', 'treacherously', 'traumatically', 'trashily', 'transparently', 'translucently', 'transcendentally', 'tranquilly', 'traitorously', 'trailingly', 'tragically', 'traditionally', 'toyingly', 'toxically', 'townwards', 'townward', 'toweringly', 'towards', 'toward', 'toughly', 'touchingly', 'touchily', 'touchedly', 'totally', 'tossily', 'torturously', 'tortuously', 'tortiously', 'torridly', 'torpidly', 'tornly', 'tormentingly', 'tormentedly', 'toppingly', 'topically', 'toothlessly', 'toothily', 'tonelessly', 'tomboyishly', 'tolerantly', 'tolerably', 'together', 'tofore', 'today', 'titularly', 'tiringly', 'tiresomely', 'tirelessly', 'tiredly', 'tipsily', 'tippily', 'tinklingly', 'tinglingly', 'timorously', 'timidly', 'timeously', 'timelessly', 'tidily', 'ticklishly', 'thwartly', 'thunderously', 'thunderingly', 'thumpingly', 'thuggishly', 'through', 'throatily', 'thrivingly', 'thrillingly', 'thriftily', 'threateningly', 'thoughtlessly', 'though', 'thornily', 'thirstily', 'thirdly', 'thinly', 'thievishly', 'thickly', 'thickheadedly', 'thermally', 'thereby', 'there', 'therapeutically', 'theoretically', 'thenadays', 'then', 'theatrically', 'thanklessly', 'textually', 'tetchily', 'testingly', 'testily', 'tersely', 'territorially', 'terrifyingly', 'terrifically', 'terminally', 'tepidly', 'tenuously', 'tenthly', 'tentatively', 'tenderly', 'tenaciously', 'temptingly', 'temptedly', 'temporarily', 'temporally', 'tempestuously', 'temperately', 'temperamentally', 'temerariously', 'tellingly', 'teetotally', 'tediously', 'technically', 'techily', 'teasingly', 'tearingly', 'tearily', 'tearfully', 'tawdrily', 'tautly', 'tauntingly', 'tattily', 'tastily', 'tastelessly', 'tastefully', 'tartly', 'tardily', 'tantivy', 'tantalizingly', 'tantalisingly', 'tanglingly', 'tangibly', 'tangentially', 'tandem', 'tamely', 'talkily', 'talkatively', 'talentedly', 'tactually', 'tactlessly', 'tactilely', 'tactically', 'tactfully', 'taciturnly', 'tacitly']
+try:
+    import lzma
+except ImportError:      # pragma: no cover - some builds omit liblzma
+    lzma = None
 
-#def generate_word(index=2):
-def generate_word(index=int):
-    generated_word = ''
-    #print("gen word index: " + str(index))
+VERSION = 3
+CHUNK = 1 << 20
+OVERLAP = 4096        # must exceed the longest token any pattern can match
 
-    if index >= 4:
-        index = index - 3
+# Decompression failures surface as a mix of these depending on the codec.
+READ_ERRORS = (OSError, EOFError, ValueError, zlib.error)
+if lzma is not None:
+    READ_ERRORS += (lzma.LZMAError,)
 
-    if index == 1:
-        generated_word = generate_adv()
-    elif index == 2:
-        generated_word = generate_noun()
-    elif index == 3:
-        generated_word = generate_adj()
-    return generated_word
+CATS = ("ipv4", "ipv6", "mac", "machineid", "hostlabel", "host",
+        "user", "uid", "email", "token")
 
-def generate_adj():
-    global adjectives
-    adjective = random.choice(adjectives)
-    adjectives.remove(adjective)
-    return adjective
+# Literals that say nothing about the environment.
+IPV4_KEEP = frozenset({
+    "0.0.0.0", "255.255.255.255",
+    "127.0.0.1", "127.0.0.0", "127.0.1.1", "127.1.1.1",
+})
+IPV6_KEEP = frozenset({"::", "::1"})
 
-def generate_noun():
-    global nouns
-    noun = random.choice(nouns)
-    nouns.remove(noun)
-    return noun
+# Hostnames that are never environment identifying.
+NEVER_MAP = frozenset({
+    "localhost", "localhost.localdomain", "localdomain",
+    "ip6-localhost", "ip6-loopback",
+    # Standard aliases from the stock /etc/hosts file.
+    "ip6-allnodes", "ip6-allrouters", "ip6-allhosts",
+    "ipv6-localhost", "ipv6-loopback", "ipv6-localnet",
+    "ipv6-mcastprefix", "ipv6-allnodes", "ipv6-allrouters",
+    "ipv6-allhosts",
+})
 
-def generate_adv():
-    global adverbs
-    adverb = random.choice(adverbs)
-    adverbs.remove(adverb)
-    return adverb
+# Generic Kubernetes/system component names. A certificate CN or a hosts file
+# can mention them, but replacing them only wrecks readability.
+SYSTEM_HOSTS = frozenset("""
+kube-apiserver kube-controller-manager kube-scheduler kube-proxy kubelet etcd
+kube-ca front-proxy-client front-proxy-ca kube-etcd kube-etcd-client-ca
+kube-apiserver-client-ca kube-apiserver-kubelet-client kubernetes
+kubernetes.default kubernetes.default.svc cluster-admin admin
+""".split())
 
-def load_mapping(mapping_file):
-    if os.path.exists(mapping_file):
-        with open(mapping_file, 'r') as file:
-            return json.load(file)
-    return {}
+# Accounts that are not identifying; obfuscating them only destroys context.
+# The collector also filters local accounts by UID, this is the backstop for
+# accounts harvested from logs.
+SYSTEM_USERS = frozenset("""
+root daemon bin sys sync games man lp mail news uucp proxy www-data backup
+list irc gnats nobody nfsnobody systemd systemd-network systemd-resolve
+systemd-timesync messagebus syslog _apt dbus sshd ntp polkitd utmp kmem tty
+disk floppy dialout audio video cdrom sudo shadow utempter at kube etcd docker
+containerd rancher rke2 k3s kubernetes kubelet node admin administrator user
+test guest
+nscd chrony chronyd dhcpcd sssd rpc rpcuser rpcbind ntpsec gdm colord rtkit
+geoclue avahi saslauth tss uuidd systemd-coredump systemd-journal-remote
+systemd-oom systemd-networkd dnsmasq haproxy nginx wwwrun tomcat postgres
+mysql mariadb redis mongodb elasticsearch logstash kibana filebeat metricbeat
+packetbeat heartbeat auditbeat ossec
+""".split())
 
-def save_mapping(mapping, mapping_file):
-    with open(mapping_file, 'w') as file:
-        json.dump(mapping, file, indent=2)
+UID_FLOOR = 1000
+UID_CEIL = 65535
 
-def extract_hostnames(text):
-    # Regular expression to match fqdn hostnames
-    hostname_regex = re.compile(r'\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b')
-    return set(hostname_regex.findall(text))
+# Systemd unit types: never a hostname suffix and never an email TLD.
+UNIT_TYPES = frozenset("""
+service socket target mount timer slice scope device path automount swap
+""".split())
 
-def extract_ip_addresses(text):
-    # Regular expression to match IP addresses
-    ip_regex = re.compile(r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b')
-    return set(ip_regex.findall(text))
+# Last labels accepted for an email address. Best effort: an address under an
+# unusual TLD is left alone rather than guessed at.
+EMAIL_TLDS = frozenset("""
+com net org edu gov mil int io co ai app dev ops cloud tech info biz name
+pro mobi asia tel travel jobs cat coop museum aero
+uk de fr jp cn au ca us ru in br it nl se ch es pl no fi dk be at cz nz za
+kr tw hk sg ie pt gr tr mx ar cl
+local internal corp lan home intra private
+""".split())
 
-def obfuscate_subdomain(subdomain, mapping, index):
-    if subdomain not in mapping:
-        # TODO implement seeding randomness
-        # TODO FIX THIS
-        return generate_word(index)
-    else:
-        print('subdomain found: ' + str(subdomain))
-        return mapping[subdomain]
+# Cipher/algorithm locals such as "aes128-gcm@openssh.com" are not people,
+# and neither are SSH key types, KEX names or mailing lists.
+CIPHER_RE = re.compile(
+    r"(?i)^(?:3des|aes|aria|camellia|chacha|curve|des|diffie|ecdh|ecdsa"
+    r"|ed25519|hmac|md5|rsa|sntrup|sha|sk-ssh|ssh|umac|webauthn)"
+    r"[0-9_-]")
+LIST_LOCAL_RE = re.compile(r"(?i)^(?:.*-(?:devel|owner|request|bounces)|"
+                           r"mailer-daemon|no-?reply|postmaster)$")
+# Public mailing list / package archive domains are not personal addresses.
+ALGO_DOMAINS = frozenset({
+    "openssh.com", "openssh.org", "libssh.org", "libssh2.org", "ssh.com",
+    "lists.linux.dev", "lists.linux-foundation.org", "vger.kernel.org",
+})
+USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{2,31}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
-def obfuscate_hostname(hostname, mapping):
-    #print("hostname we're splitting: " + str(hostname))
-    subdomains = hostname.split('.')
-    obfuscated_subdomains = [obfuscate_subdomain(sub, mapping, subdomains.index(sub)+1) for sub in subdomains]
-    obfuscated_hostname = '.'.join(obfuscated_subdomains)
-    #print("new masked hostname: " + str(obfuscated_hostname))
+_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+_H = r"[0-9A-Fa-f]"
 
-    mapping[hostname] = obfuscated_hostname
-    return obfuscated_hostname
+# Full IPv6, alternatives ordered longest-first. Requires either eight groups
+# or a "::", so timestamps like 12:34:56 and MAC addresses do not match.
+IPV6_BODY = "|".join((
+    r"(?:%s{1,4}:){7}%s{1,4}" % (_H, _H),
+    r"(?:%s{1,4}:){1,7}:" % _H,
+    r"(?:%s{1,4}:){1,6}:%s{1,4}" % (_H, _H),
+    r"(?:%s{1,4}:){1,5}(?::%s{1,4}){1,2}" % (_H, _H),
+    r"(?:%s{1,4}:){1,4}(?::%s{1,4}){1,3}" % (_H, _H),
+    r"(?:%s{1,4}:){1,3}(?::%s{1,4}){1,4}" % (_H, _H),
+    r"(?:%s{1,4}:){1,2}(?::%s{1,4}){1,5}" % (_H, _H),
+    r"%s{1,4}:(?::%s{1,4}){1,6}" % (_H, _H),
+    r":(?:(?::%s{1,4}){1,7}|:)" % _H,
+))
 
-def obfuscate_host(hostname, mapping):
-    obfuscated_hostname = obfuscate_subdomain(hostname, mapping, 2)
-    mapping[hostname] = obfuscated_hostname
-    return obfuscated_hostname
+_MID = r"(?:_MACHINE_ID|MACHINE_ID|machine-id|machine_id|BOOT_ID|boot-id|boot_id)"
 
-def obfuscate_ip_address(ip_address, ip_mapping):
-    octets = ip_address.split('.')
-    obfuscated_octets = []
-    if ip_address not in ip_mapping:
-        #obfuscated_octets = [octets[0]] + [generate_word(octets.index(_)) for _ in octets[1:]]
-        obfuscated_octets.append(octets[0])
-        counter = 0
-        #fixme
-        for _ in octets[1:]:
-            obfuscated_octets.append(generate_word(counter+1))
-            counter += 1
-            if counter == 3:
-                counter = 0
+PATTERNS = (
+    # MAC before IPv6: a six group colon hex run is ambiguous otherwise.
+    ("mac",
+     r"(?<![0-9A-Fa-f:])(?:%s{2}:){5}%s{2}(?![0-9A-Fa-f:])" % (_H, _H)
+     + r"|(?<![0-9A-Fa-f-])(?:%s{2}-){5}%s{2}(?![0-9A-Fa-f-])" % (_H, _H)
+     + r"|(?<![0-9A-Fa-f.])%s{4}(?:\.%s{4}){2}(?![0-9A-Fa-f.])" % (_H, _H)),
+    # Brackets are deliberately not in the boundary classes: "[fd00::1]:6443"
+    # is the common URL form and the address inside must still be replaced,
+    # leaving the brackets and the port in place.
+    ("ipv6",
+     r"(?<![0-9A-Fa-f:.])(?:" + IPV6_BODY + r")(?![0-9A-Fa-f:.])"),
+    ("ipv4",
+     r"(?<![0-9A-Za-z.])" + _OCTET + r"(?:\." + _OCTET + r"){3}"
+     r"(?![0-9A-Za-z.])"),
+    ("machineid", _MID + r"\s*[=:]\s*[0-9a-f]{32}"),
+    # Candidates; Engine.email_accepts() rejects unit names, cipher locals and
+    # dotted version strings before anything is replaced.
+    ("email",
+     r"(?<![0-9A-Za-z._%+-])[0-9A-Za-z._%+-]+@[0-9A-Za-z-]+"
+     r"(?:\.[0-9A-Za-z-]+)+(?![0-9A-Za-z._-])"),
+)
 
-            #reset counter
-            #if counter == 3:
-            #    counter = 0
-        #print(f"obfuscated_octets: " + str(obfuscated_octets))
-        ip_mapping[ip_address] = '.'.join(obfuscated_octets)
-    return ip_mapping[ip_address]
+UID_CTX = re.compile(
+    r"(?P<ctx>\b(?:uid|auid|euid|_UID|_AUDIT_ID|_SYSTEMD_UID)\s*[=:]\s*)"
+    r"(?P<val>[0-9]{1,5})\b")
+MID_CTX = re.compile(
+    r"(?P<ctx>" + _MID + r"\s*[=:]\s*)"
+    r"(?P<val>[0-9a-f]{32})")
 
-def obfuscate_text(text, hostname_mapping, ip_mapping):
-    hostnames = extract_hostnames(text)
-    ip_addresses = extract_ip_addresses(text)
-    short_hostname = socket.gethostname()
-    skip_list = ["lib.*so", "io.*containerd", "systemd-*", "net.ipv*", "kernel*", ".*cattle.io.*", ".*tar.gz", ".*service", ".*log", ".*k8s.io"]
+# Group-name-free version for embedding in the combined alternation.
+UID_CTX_EMBED = (r"\b(?:uid|auid|euid|_UID|_AUDIT_ID|_SYSTEMD_UID)\s*[=:]\s*"
+                 r"[0-9]{1,5}\b")
 
-    for hostname in hostnames:
-        # leverage skip list
-        skip_check = ''
-        skip_regex_matches = list(map(lambda regex: re.search(regex, hostname), skip_list))
-        for match in skip_regex_matches:
-            if match is not None:
-                skip_check = 'found'
+AUDIT_ACCT_RE = re.compile(r'acct="([^"]+)"')
+JOURNAL_USER_RE = re.compile(r"\bUSER=([A-Za-z_][A-Za-z0-9_.-]*)")
+PASSWD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*):[^:]*:(\d+):", re.M)
+NAME_FIELD_RE = re.compile(r"^Name:\s+(\S+)")
+CERT_CN_RE = re.compile(r"\bCN\s*=\s*([^,\n]+)")
+CERT_DNS_RE = re.compile(r"DNS:([A-Za-z0-9*._-]+)")
 
-        if skip_check != "":
+# Bounded set of paths to harvest the known set from. Deliberately not a full
+# walk: harvesting must not cost a second pass over the tree. Both the normal
+# layout (root/<archive>/systeminfo) and standalone --obfuscate-dir, where the
+# root is the collection itself, are covered.
+HARVEST_GLOBS = (
+    "kubectl/nodes", "*/kubectl/nodes",
+    "kubectl/nodes.json", "*/kubectl/nodes.json",
+    "kubectl/nodesdescribe", "*/kubectl/nodesdescribe",
+    "systeminfo/hostname", "*/systeminfo/hostname",
+    "systeminfo/hostnamefqdn", "*/systeminfo/hostnamefqdn",
+    "systeminfo/etchosts", "*/systeminfo/etchosts",
+    "systeminfo/etcresolvconf", "*/systeminfo/etcresolvconf",
+    "systeminfo/systemd-resolved", "*/systeminfo/systemd-resolved",
+    "systeminfo/ps", "*/systeminfo/ps",
+    "systemlogs/audit*", "*/systemlogs/audit*",
+    "systemlogs/messages", "*/systemlogs/messages",
+    "systemlogs/syslog", "*/systemlogs/syslog",
+    "systemlogs/secure", "*/systemlogs/secure",
+    "systemlogs/auth.log", "*/systemlogs/auth.log",
+    "certs/*", "*/certs/*", "*/certs/*/*",
+    "tmpcerts/*", "*/tmpcerts/*",
+    "kubeadm/pki/*/*", "*/kubeadm/pki/*/*",
+)
+HARVEST_READ_LIMIT = 8 << 20
+HARVEST_CERT_LIMIT = 256 << 10
+HARVEST_NODE_LIMIT = 5000
+
+# Files whose contents are version/package/system metadata. They contain
+# dotted version strings that look like IPv4 addresses, so the IPv4 rule is
+# skipped there. No identifying address lives in these files.
+REFERENCE_BASES = frozenset("""
+osrelease uname lsmod cpuinfo lscpu sysctla systemd-units
+systemd-unit-files service-statusall
+""".split())
+
+
+class Engine:
+    def __init__(self, key):
+        self.key = key
+        self.maps = {c: {} for c in CATS}
+        self.fakes = {c: set() for c in CATS}
+        self.all_fakes = set()
+        self.all_origs = set()
+        self.known_tokens = []
+        self.known_suffixes = set()
+        self.users = set()
+        self._perm_cache = {}
+        self._uid_perm = None
+        self._rx = None
+        self._name_rx = None
+        self._rxs = {}
+        self._handlers = {}
+        # Per-match memoisation: logs repeat the same few hundred tokens
+        # millions of times, so a (kind, raw) -> output cache removes almost
+        # all of the per-match Python overhead.
+        self._memo = {}
+        self._memo_max = 250000
+        # Bytes view of every fake we have produced, so the common case in
+        # both the transform and the verify pass is a single set lookup with
+        # no decode.
+        self._fake_bytes = set()
+        self._vmemo = {}
+        self.stats = {"files": 0, "bytes": 0, "skipped": [], "renamed": 0,
+                      "tokens": 0, "leaks": [], "leak_count": 0,
+                      "resumed": 0}
+
+    # -- key derivation ----------------------------------------------------
+    def _h(self, domain, n=0):
+        msg = ("%s\x00%d" % (domain, n)).encode()
+        return hmac.new(self.key, msg, hashlib.sha256).digest()
+
+    def _hex(self, domain, length, n=0):
+        return binascii.hexlify(self._h(domain, n)).decode()[:length]
+
+    def _perm(self, pos, n=0):
+        cache_key = (pos, n)
+        if cache_key not in self._perm_cache:
+            vals = list(range(256))
+            order = sorted(vals, key=lambda v: self._h("ipv4:%d:%d:%d"
+                                                       % (pos, v, n)))
+            self._perm_cache[cache_key] = {v: order[i] for i, v in enumerate(vals)}
+        return self._perm_cache[cache_key]
+
+    def _uid_map(self):
+        if self._uid_perm is None:
+            vals = list(range(UID_FLOOR, UID_CEIL + 1))
+            order = sorted(vals, key=lambda v: self._h("uid:%d" % v))
+            self._uid_perm = {v: order[i] for i, v in enumerate(vals)}
+        return self._uid_perm
+
+    # -- known set ---------------------------------------------------------
+    def add_known_host(self, host):
+        host = (host or "").strip().strip("\"'").strip().strip(".")
+        if not host or any(ch.isspace() for ch in host):
+            return
+        low = host.lower()
+        if low.startswith("*."):
+            low = low[2:].lstrip(".")
+        if not low or low in NEVER_MAP or low in SYSTEM_HOSTS:
+            return
+        if "." not in low:
+            if LABEL_RE.match(low):
+                self.add_known_token(low)
+            return
+        labels = low.split(".")
+        if len(labels) < 2 or labels[-1] in UNIT_TYPES:
+            return
+        if any(not LABEL_RE.match(p) for p in labels):
+            return
+        # The full name and every parent suffix down to two labels. The bare
+        # TLD is deliberately not added: matching every *.com would be worse
+        # than the heuristic this replaces.
+        for i in range(len(labels) - 1):
+            suffix = ".".join(labels[i:])
+            if suffix in SYSTEM_HOSTS or suffix in NEVER_MAP:
+                continue
+            self.known_suffixes.add(suffix)
+
+    def add_node(self, name):
+        """A node name: also learn its short label when it is an FQDN."""
+        name = (name or "").strip().strip(".")
+        if not name:
+            return
+        self.add_known_host(name)
+        if "." in name:
+            first = name.split(".")[0].lower()
+            if LABEL_RE.match(first) and first not in SYSTEM_HOSTS \
+                    and first not in NEVER_MAP:
+                self.add_known_token(first)
+
+    def add_known_token(self, token):
+        token = (token or "").strip()
+        if not token or any(ch.isspace() for ch in token):
+            return
+        low = token.lower()
+        if len(low) < 3 or low in self.all_fakes:
+            return
+        if low in NEVER_MAP or low in SYSTEM_HOSTS:
+            return
+        if low not in self.known_tokens:
+            self.known_tokens.append(low)
+
+    def add_user(self, name):
+        name = (name or "").strip().strip("\"'")
+        if not name or name in self.all_fakes:
+            return
+        low = name.lower()
+        if low in SYSTEM_USERS or low in NEVER_MAP:
+            return
+        if not USER_RE.match(name):
+            return
+        if CIPHER_RE.match(name):
+            return
+        self.users.add(name)
+
+    # -- regex -------------------------------------------------------------
+    def build_rx(self):
+        """Content regexes for the two profiles plus a looser rename variant.
+
+        In file content a hyphen or dot is part of an identifier, so
+        "node1" must not match inside "node1-2026" or "node1.prod". In a path
+        component those are separators, so the rename pass uses boundaries
+        that only exclude alphanumerics.
+        """
+        self._handlers = {name: getattr(self, "_h_" + name)
+                          for name, _pat in PATTERNS}
+        self._handlers["host"] = self._h_host
+        self._handlers["token"] = self._h_token
+        self._handlers["user"] = self._h_user
+        self._handlers["uidctx"] = self._h_uidctx
+        self._rxs = {
+            "full": self._compile("full", name_mode=False),
+            "reference": self._compile("reference", name_mode=False),
+        }
+        self._rx = self._rxs["full"]
+        self._name_rx = self._compile("full", name_mode=True)
+        return self._rx
+
+    @staticmethod
+    def _loosen(pat):
+        return (pat.replace(r"(?<![0-9A-Za-z.])", r"(?<![0-9A-Za-z])")
+                   .replace(r"(?![0-9A-Za-z.])", r"(?![0-9A-Za-z])")
+                   .replace(r"(?<![0-9A-Za-z-])", r"(?<![0-9A-Za-z])")
+                   .replace(r"(?![0-9A-Za-z-])", r"(?![0-9A-Za-z])")
+                   .replace(r"(?<![0-9A-Fa-f])", r"(?<![0-9A-Fa-z])")
+                   .replace(r"(?![0-9A-Fa-f])", r"(?![0-9A-Fa-z])"))
+
+    def _host_pattern(self, name_mode=False):
+        suffixes = [s for s in self.known_suffixes if s not in NEVER_MAP]
+        if not suffixes:
+            return None
+        alt = "|".join(re.escape(s) for s in
+                       sorted(suffixes, key=len, reverse=True))
+        label = r"[0-9A-Za-z](?:[0-9A-Za-z-]*[0-9A-Za-z])?"
+        if name_mode:
+            lead = r"(?<![0-9A-Za-z])"
+            tail = r"(?![0-9A-Za-z])"
+        else:
+            lead = r"(?<![0-9A-Za-z.])"
+            # Reject a partial host such as "example.com" in
+            # "example.com.evil", while still allowing a trailing DNS dot.
+            tail = r"(?![0-9A-Za-z-])(?!\.[0-9A-Za-z])"
+        return lead + r"(?:" + label + r"\.)*(?:" + alt + r")" + tail
+
+    def _compile(self, profile, name_mode=False):
+        pats = []
+        for name, pat in PATTERNS:
+            if profile == "reference" and name == "ipv4":
+                continue
+            pats.append((name, self._loosen(pat) if name_mode else pat))
+        host = self._host_pattern(name_mode)
+        if host:
+            pats.append(("host", host))
+        if self.known_tokens:
+            escaped = "|".join(re.escape(t) for t in
+                               sorted(self.known_tokens, key=len, reverse=True))
+            # Alphanumeric-only boundaries: a node name is nearly always the
+            # suffix of a longer hyphenated or underscored token in logs and
+            # in /var/log/pods paths. URL-encoded separators such as the
+            # "%3D" in fieldSelector=hostname%3Dnode1 put an alphanumeric
+            # character directly before the token, so accept them explicitly.
+            pats.append(("token",
+                         r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![0-9A-Za-z]))"
+                         r"(?:" + escaped + r")(?![0-9A-Za-z])"))
+        if self.users:
+            escaped = "|".join(re.escape(u) for u in
+                               sorted(self.users, key=len, reverse=True))
+            # Strict boundaries for usernames, and "/" is excluded on the left
+            # except after "/home/". Without that, an account named "dev"
+            # would rewrite every /dev/... path in the collection. A dot is
+            # allowed on the right because usernames commonly end a sentence
+            # ("New session 23 of user ec2-user.").
+            pats.append(("user",
+                         r"(?<![0-9A-Za-z._/-])(?:%s)(?![0-9A-Za-z_-])" % escaped
+                         + r"|(?<=/home/)(?:%s)(?![0-9A-Za-z_-])" % escaped))
+        pats.append(("uidctx", UID_CTX_EMBED))
+        return re.compile(b"|".join(
+            b"(?P<%s>%s)" % (name.encode(), pat.encode()) for name, pat in pats))
+
+    def profile_for(self, rel):
+        """Reference files contain versions, not addresses."""
+        norm = rel.replace(os.sep, "/")
+        parts = norm.split("/")
+        base = parts[-1]
+        if base == "versions":
+            return "reference"
+        if len(parts) >= 2 and parts[-2] == "systeminfo":
+            if base in REFERENCE_BASES or base.startswith("packages-"):
+                return "reference"
+        return "full"
+
+    # -- classification ----------------------------------------------------
+    def host_ok(self, text):
+        low = text.lower()
+        if low in NEVER_MAP or low in SYSTEM_HOSTS:
+            return False
+        return all(LABEL_RE.match(p) for p in low.split("."))
+
+    def email_accepts(self, text):
+        local, sep, domain = text.partition("@")
+        if not sep or not local:
+            return False
+        labels = domain.lower().strip(".").split(".")
+        if len(labels) < 2:
+            return False
+        if labels[-1] in UNIT_TYPES or labels[-1] not in EMAIL_TLDS:
+            return False
+        if any(not LABEL_RE.match(p) for p in labels):
+            return False
+        if CIPHER_RE.match(local) or LIST_LOCAL_RE.match(local):
+            return False
+        if labels[0] in ("lists", "list", "mailman", "groups"):
+            return False
+        if domain.lower().strip(".") in ALGO_DOMAINS:
+            return False
+        if local.lower() in SYSTEM_USERS:
+            return False
+        return local.lower() not in ("unknown", "unknown-user")
+
+    # -- mapping -----------------------------------------------------------
+    def _note_fake(self, value):
+        self.all_fakes.add(value)
+        self._fake_bytes.add(value.encode("latin-1", "replace"))
+
+    def _record(self, cat, orig, fake):
+        self.maps[cat][orig] = fake
+        self.fakes[cat].add(fake)
+        self.all_origs.add(orig)
+        self._note_fake(fake)
+        self.stats["tokens"] += 1
+        return fake
+
+    def _fresh(self, cat, orig, make):
+        """Derive a fake that differs from orig and is not already in use."""
+        for n in range(256):
+            cand = make(n)
+            if cand != orig and cand not in self.all_fakes \
+                    and cand not in self.all_origs:
+                return cand
+        raise RuntimeError("could not derive a unique token for %s" % cat)
+
+    def map_ipv4(self, raw):
+        if raw in IPV4_KEEP:
+            return raw
+        if raw in self.maps["ipv4"]:
+            return self.maps["ipv4"][raw]
+        octets = [int(x) for x in raw.split(".")]
+
+        def make(n):
+            return ".".join(str(self._perm(i, n)[octets[i]]) for i in range(4))
+
+        return self._record("ipv4", raw, self._fresh("ipv4", raw, make))
+
+    def map_ipv6(self, raw):
+        if raw in IPV6_KEEP:
+            return raw
+        if raw in self.maps["ipv6"]:
+            return self.maps["ipv6"][raw]
+        try:
+            packed = ipaddress.IPv6Address(raw).packed
+        except ValueError:
+            return raw
+        prefix, iid = packed[:8], packed[8:]
+
+        def make(n):
+            fp = b"\xfd" + self._h("v6p:%s" % prefix.hex(), n)[:7]
+            fi = self._h("v6i:%s" % iid.hex(), n)[:8]
+            return str(ipaddress.IPv6Address(fp + fi))
+
+        return self._record("ipv6", raw, self._fresh("ipv6", raw, make))
+
+    def map_mac(self, raw):
+        hexonly = re.sub(r"[^0-9A-Fa-f]", "", raw)
+        if len(hexonly) != 12:
+            return raw
+        low = hexonly.lower()
+        if low not in self.maps["mac"]:
+            def make(n):
+                return self._h("mac:%s" % low, n).hex()[:12]
+            self._record("mac", low, self._fresh("mac", low, make))
+        fake_hex = self.maps["mac"][low]
+        # Re-render in the input's own style so the log keeps its shape, and
+        # register every rendering so a re-run recognises it as ours.
+        sep = ":" if ":" in raw else ("-" if "-" in raw else ".")
+        group = 2 if sep in ":-" else 4
+        digits = fake_hex.upper() if raw.upper() == raw and raw != raw.lower() \
+            else fake_hex
+        out = sep.join(digits[i:i + group] for i in range(0, 12, group))
+        self._note_fake(out)
+        return out
+
+    def map_machineid(self, raw):
+        if raw in self.maps["machineid"]:
+            return self.maps["machineid"][raw]
+
+        def make(n):
+            return self._hex("machineid:%s" % raw, 32, n)
+
+        return self._record("machineid", raw,
+                            self._fresh("machineid", raw, make))
+
+    def map_label(self, label):
+        low = label.lower()
+        if low in self.maps["hostlabel"]:
+            return self.maps["hostlabel"][low]
+
+        def make(n):
+            return "h" + self._hex("label:%s" % low, 8, n)
+
+        return self._record("hostlabel", low,
+                            self._fresh("hostlabel", low, make))
+
+    def map_host(self, raw):
+        low = raw.lower()
+        if low in self.maps["host"]:
+            return self.maps["host"][low]
+        fake = ".".join(self.map_label(p) for p in low.split("."))
+        self.maps["host"][low] = fake
+        self._note_fake(fake)
+        self.stats["tokens"] += 1
+        return fake
+
+    def map_user(self, name):
+        if name in self.maps["user"]:
+            return self.maps["user"][name]
+
+        def make(n):
+            return "u" + self._hex("user:%s" % name, 6, n)
+
+        return self._record("user", name, self._fresh("user", name, make))
+
+    def map_uid(self, value):
+        if value in self.maps["uid"]:
+            return self.maps["uid"][value]
+        num = int(value)
+        if num < UID_FLOOR or num > UID_CEIL:
+            return value
+
+        def make(n):
+            if n == 0:
+                return str(self._uid_map()[num])
+            span = UID_CEIL - UID_FLOOR
+            return str(UID_FLOOR + int(self._hex("uid:%d" % num, 8, n), 16)
+                       % span)
+
+        return self._record("uid", value, self._fresh("uid", value, make))
+
+    def map_email(self, raw):
+        if raw in self.maps["email"]:
+            return self.maps["email"][raw]
+        local, _, domain = raw.partition("@")
+        fake = "%s@%s" % (self.map_user(local),
+                          ".".join(self.map_label(p)
+                                   for p in domain.lower().strip(".").split(".")))
+        self.maps["email"][raw] = fake
+        self._note_fake(fake)
+        self.stats["tokens"] += 1
+        return fake
+
+    def map_token(self, raw):
+        low = raw.lower()
+        if low in self.maps["token"]:
+            return self.maps["token"][low]
+
+        def make(n):
+            return "t" + self._hex("token:%s" % low, 8, n)
+
+        return self._record("token", low, self._fresh("token", low, make))
+
+    # -- per kind handlers -------------------------------------------------
+    def _h_mac(self, t):
+        return self.map_mac(t)
+
+    def _h_ipv6(self, t):
+        return self.map_ipv6(t)
+
+    def _h_ipv4(self, t):
+        return self.map_ipv4(t)
+
+    def _h_machineid(self, t):
+        m = MID_CTX.match(t)
+        if not m or m.group("val") in self.all_fakes:
+            return t
+        return m.group("ctx") + self.map_machineid(m.group("val"))
+
+    def _h_email(self, t):
+        if not self.email_accepts(t):
+            return t
+        return self.map_email(t)
+
+    def _h_host(self, t):
+        if not self.host_ok(t):
+            return t
+        return self.map_host(t)
+
+    def _h_token(self, t):
+        return self.map_token(t)
+
+    def _h_user(self, t):
+        return self.map_user(t)
+
+    def _h_uidctx(self, t):
+        m = UID_CTX.match(t)
+        if not m or int(m.group("val")) < UID_FLOOR \
+                or m.group("val") in self.all_fakes:
+            return t
+        return m.group("ctx") + self.map_uid(m.group("val"))
+
+    # -- transform ---------------------------------------------------------
+    def sub_bytes(self, buf, cut, rx=None):
+        """Replace matches that start before `cut`.
+
+        Returns (output, consumed, n_matches). Everything from `consumed`
+        onwards is carried into the next iteration, so a token spanning a
+        chunk boundary is handled exactly once and never truncated.
+        """
+        rx = rx or self._rx
+        parts = []
+        pos = 0
+        consumed = cut
+        n_matches = 0
+        memo = self._memo
+        memo_max = self._memo_max
+        fake_bytes = self._fake_bytes
+        for m in rx.finditer(buf):
+            if m.start() >= cut:
+                break
+            kind = m.lastgroup
+            if kind is None:
+                continue
+            raw = m.group(0)
+            n_matches += 1
+            key = (kind, raw)
+            out = memo.get(key)
+            if out is None:
+                if raw in fake_bytes:
+                    # Already one of our outputs: keeps a re-run idempotent
+                    # even when the state file is missing.
+                    out = raw
+                else:
+                    try:
+                        text = raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        continue
+                    out = self._handlers[kind](text).encode("latin-1")
+                if len(memo) < memo_max:
+                    memo[key] = out
+            if m.start() > pos:
+                parts.append(buf[pos:m.start()])
+            parts.append(out)
+            pos = m.end()
+            if pos > consumed:
+                consumed = pos
+        if pos < consumed:
+            parts.append(buf[pos:consumed])
+        return b"".join(parts), consumed, n_matches
+
+    # -- verification ------------------------------------------------------
+    def verify_prefix(self, buf, cut, rx=None):
+        """Verify matches that start before `cut`.
+
+        Mirrors sub_bytes' carry semantics: a match is consumed whole and
+        anything starting at or after `cut` is left for the next call.
+        """
+        rx = rx or self._rx
+        leaks = []
+        consumed = cut
+        fake_bytes = self._fake_bytes
+        vmemo = self._vmemo
+        for m in rx.finditer(buf):
+            if m.start() >= cut:
+                break
+            kind = m.lastgroup
+            if kind is None:
+                continue
+            raw = m.group(0)
+            if m.end() > consumed:
+                consumed = m.end()
+            # Fast path: almost everything in the output is one of our own
+            # fakes, and that is a single bytes set lookup with no decode.
+            if raw in fake_bytes:
+                continue
+            key = (kind, raw)
+            if vmemo.get(key):
+                continue
+            try:
+                text = raw.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            if text in self.all_fakes:
+                vmemo[key] = True
+                continue
+            if kind == "ipv4" and text in IPV4_KEEP:
+                vmemo[key] = True
+                continue
+            if kind == "ipv6" and text in IPV6_KEEP:
+                vmemo[key] = True
+                continue
+            if kind == "host" and not self.host_ok(text):
+                vmemo[key] = True
+                continue
+            if kind == "email" and not self.email_accepts(text):
+                vmemo[key] = True
+                continue
+            # Context-anchored kinds match "ctx+value", so the fake-set check
+            # has to be made against the extracted value, not the whole match.
+            if kind == "machineid":
+                mm = MID_CTX.match(text)
+                if not mm or mm.group("val") in self.all_fakes:
+                    vmemo[key] = True
+                    continue
+            if kind == "uidctx":
+                mm = UID_CTX.match(text)
+                if not mm or int(mm.group("val")) < UID_FLOOR \
+                        or mm.group("val") in self.all_fakes:
+                    vmemo[key] = True
+                    continue
+            leaks.append((kind, text))
+        return leaks, consumed
+
+    def verify_bytes(self, buf, rx=None):
+        return self.verify_prefix(buf, len(buf), rx)[0]
+
+    def _record_leaks(self, leaks, where):
+        for kind, text in leaks:
+            self.stats["leak_count"] += 1
+            if len(self.stats["leaks"]) < 40:
+                self.stats["leaks"].append((where, kind, text))
+
+    def _note_leaks(self, data, where, rx=None):
+        self._record_leaks(self.verify_bytes(data, rx), where)
+
+    # -- file processing ---------------------------------------------------
+    @staticmethod
+    def _compressed_kind(head):
+        """Recognise gzip/bzip2/xz by magic, not by file name."""
+        if head.startswith(b"\x1f\x8b"):
+            return "gzip"
+        if head.startswith(b"BZh") and len(head) > 3 \
+                and head[3:4].isdigit():
+            return "bz2"
+        if head.startswith(b"\xfd7zXZ\x00"):
+            return "xz"
+        return None
+
+    @staticmethod
+    def _open_decompressor(kind, fh):
+        if kind == "gzip":
+            return gzip.GzipFile(fileobj=fh, mode="rb")
+        if kind == "bz2":
+            return bz2.BZ2File(fh, "rb")
+        if lzma is None:
+            raise OSError("lzma module unavailable")
+        return lzma.LZMAFile(fh, "rb")
+
+    @staticmethod
+    def _open_compressor(kind, fh):
+        """Recompress with no file name or timestamp in the header.
+
+        The original header must not be copied: gzip stores the source file
+        name and mtime, either of which can carry a hostname.
+        """
+        if kind == "gzip":
+            return gzip.GzipFile(fileobj=fh, mode="wb", mtime=0)
+        if kind == "bz2":
+            return bz2.BZ2File(fh, "wb")
+        return lzma.LZMAFile(fh, "wb")
+
+    def _obfuscate_stream(self, reader, out, first, rx, rel):
+        buf = first
+        vbuf = b""
+        while True:
+            chunk = reader.read(CHUNK)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) <= OVERLAP:
+                continue
+            cut = len(buf) - OVERLAP
+            data, consumed, _n = self.sub_bytes(buf, cut, rx)
+            out.write(data)
+            vbuf += data
+            if len(vbuf) > OVERLAP:
+                vcut = len(vbuf) - OVERLAP
+                leaks, vconsumed = self.verify_prefix(vbuf, vcut, rx)
+                self._record_leaks(leaks, rel)
+                vbuf = vbuf[vconsumed:]
+            self.stats["bytes"] += len(data)
+            buf = buf[consumed:]
+        data, _, _n = self.sub_bytes(buf, len(buf), rx)
+        out.write(data)
+        vbuf += data
+        leaks, _ = self.verify_prefix(vbuf, len(vbuf), rx)
+        self._record_leaks(leaks, rel)
+        self.stats["bytes"] += len(data)
+
+    def process_file(self, path, rel, processed, max_size=0):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            self.stats["skipped"].append((rel, "stat failed: %s" % exc))
+            return
+        if stat.S_ISLNK(st.st_mode):
+            self.stats["skipped"].append((rel, "symlink"))
+            return
+        if not stat.S_ISREG(st.st_mode):
+            self.stats["skipped"].append((rel, "not a regular file"))
+            return
+        if max_size and st.st_size > max_size:
+            self.stats["skipped"].append(
+                (rel, "larger than %d bytes" % max_size))
+            return
+
+        rx = self._rxs[self.profile_for(rel)]
+        try:
+            src = open(path, "rb")
+        except OSError as exc:
+            self.stats["skipped"].append((rel, "open failed: %s" % exc))
+            return
+
+        reader = src
+        kind = None
+        try:
+            head = src.read(CHUNK)
+            kind = self._compressed_kind(head)
+            if kind:
+                # Compressed logs were skipped in the past, which silently
+                # shipped their contents un-obfuscated. Stream through the
+                # codec instead and verify the decompressed bytes.
+                src.seek(0)
+                reader = self._open_decompressor(kind, src)
+                head = reader.read(CHUNK)
+            elif b"\x00" in head:
+                self.stats["skipped"].append((rel, "binary"))
+                return
+        except READ_ERRORS as exc:
+            self.stats["skipped"].append(
+                (rel, "corrupt %s: %s" % (kind or "input", exc)))
+            return
+        finally:
+            if reader is not src:
+                try:
+                    reader.close()
+                except (OSError, ValueError):
+                    pass
+            src.close()
+
+        # The handle above was only used to sniff the format. Reopen and
+        # stream so the full body is processed exactly once.
+        try:
+            src = open(path, "rb")
+        except OSError as exc:
+            self.stats["skipped"].append((rel, "open failed: %s" % exc))
+            return
+        reader = src
+        try:
+            if kind:
+                reader = self._open_decompressor(kind, src)
+                first = reader.read(CHUNK)
+            else:
+                first = src.read(CHUNK)
+        except READ_ERRORS as exc:
+            if reader is not src:
+                reader.close()
+            src.close()
+            self.stats["skipped"].append(
+                (rel, "corrupt %s: %s" % (kind or "input", exc)))
+            return
+
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=os.path.dirname(path) or ".", prefix=".obf-")
+        try:
+            with os.fdopen(tmp_fd, "wb") as raw_out:
+                out = self._open_compressor(kind, raw_out) if kind else raw_out
+                try:
+                    self._obfuscate_stream(reader, out, first, rx, rel)
+                finally:
+                    if out is not raw_out:
+                        out.close()
+            os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+            try:
+                os.chown(tmp_path, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+            os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(tmp_path, path)
+        except READ_ERRORS as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            self.stats["skipped"].append(
+                (rel, "read failed: %s" % exc))
+            return
+        except OSError as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            self.stats["skipped"].append((rel, "write failed: %s" % exc))
+            return
+        finally:
+            if reader is not src:
+                try:
+                    reader.close()
+                except (OSError, ValueError):
+                    pass
+            src.close()
+        self.stats["files"] += 1
+        # Record the *output* stat: size changes after obfuscation, so
+        # recording the input stat would mean nothing ever resumes.
+        try:
+            out_st = os.stat(path)
+            processed[rel] = [out_st.st_size, out_st.st_mtime_ns]
+        except OSError:
+            pass
+
+    # -- path renaming -----------------------------------------------------
+    def rename_tree(self, root):
+        """Rename path components that embed identifiers.
+
+        Returns {(original_parent, old_name): new_name} so the caller can
+        translate its resume state: the recorded paths predate the renames.
+        """
+        renames = {}
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for name in filenames + dirnames:
+                entries.append(os.path.join(dirpath, name))
+        for path in entries:
+            parent, name = os.path.split(path)
+            data = name.encode("utf-8", "surrogateescape")
+            new_data, _, _n = self.sub_bytes(data, len(data), self._name_rx)
+            if new_data == data:
+                continue
+            self._note_leaks(new_data, "name:" + name, self._name_rx)
+            try:
+                new_name = new_data.decode("utf-8", "surrogateescape")
+            except UnicodeDecodeError:
+                continue
+            target = os.path.join(parent, new_name)
+            n = 1
+            base, ext = os.path.splitext(new_name)
+            while os.path.lexists(target):
+                target = os.path.join(parent, "%s-%d%s" % (base, n, ext))
+                n += 1
+            try:
+                os.rename(path, target)
+            except OSError as exc:
+                self.stats["skipped"].append(
+                    (name, "rename failed: %s" % exc))
+                continue
+            self.stats["renamed"] += 1
+            renames[(parent, name)] = os.path.basename(target)
+        return renames
+
+    @staticmethod
+    def translate_paths(processed, renames, root):
+        """Re-key resume state after renames, using pre-rename parents."""
+        if not renames:
+            return processed
+        out = {}
+        for rel, value in processed.items():
+            parts = rel.split(os.sep)
+            parent = root
+            new_parts = []
+            for comp in parts:
+                new_parts.append(renames.get((parent, comp), comp))
+                parent = os.path.join(parent, comp)
+            out[os.sep.join(new_parts)] = value
+        return out
+
+    # -- persistence -------------------------------------------------------
+    def to_map(self, processed):
+        return {
+            "version": VERSION,
+            "key": binascii.hexlify(self.key).decode(),
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "maps": {c: self.maps[c] for c in CATS if self.maps[c]},
+            "processed": processed,
+        }
+
+    def load_map(self, data):
+        if data.get("version") != VERSION:
+            raise ValueError("map version %r is not %d"
+                             % (data.get("version"), VERSION))
+        for cat, mapping in (data.get("maps") or {}).items():
+            if cat not in self.maps:
+                continue
+            for orig, fake in mapping.items():
+                self.maps[cat][orig] = fake
+                self.fakes[cat].add(fake)
+                self._note_fake(fake)
+                self.all_origs.add(orig)
+        return data.get("processed") or {}
+
+
+# ---------------------------------------------------------------------------
+# Harvesting
+# ---------------------------------------------------------------------------
+def _read_lines(path, limit=HARVEST_READ_LIMIT):
+    total = 0
+    with open(path, "r", errors="replace") as fh:
+        for line in fh:
+            total += len(line)
+            if total > limit:
+                break
+            yield line
+
+
+def harvest(engine, root):
+    """Populate the known set from a bounded set of already collected files."""
+    for pattern in HARVEST_GLOBS:
+        for path in glob.glob(os.path.join(root, pattern)):
+            if not os.path.isfile(path):
+                continue
+            base = os.path.basename(path)
+            try:
+                if base in ("nodes", "nodes.json", "nodesdescribe"):
+                    _harvest_nodes(engine, path, base)
+                elif base in ("hostname", "hostnamefqdn"):
+                    for line in _read_lines(path):
+                        engine.add_node(line.strip())
+                elif base == "etchosts":
+                    _harvest_hosts_file(engine, path)
+                elif base in ("etcresolvconf", "systemd-resolved"):
+                    _harvest_resolv(engine, path)
+                elif base == "ps":
+                    _harvest_ps(engine, path)
+                elif base.startswith(("audit", "messages", "syslog",
+                                      "secure", "auth.log")):
+                    _harvest_logs(engine, path)
+                elif "/certs/" in path or "/pki/" in path \
+                        or "/tmpcerts/" in path:
+                    _harvest_cert(engine, path)
+            except (OSError, ValueError):
+                continue
+
+
+def _harvest_nodes(engine, path, base):
+    if base.endswith(".json"):
+        try:
+            with open(path, "r", errors="replace") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            return
+        for item in (doc.get("items") or []) if isinstance(doc, dict) else []:
+            name = ((item or {}).get("metadata") or {}).get("name")
+            if name:
+                engine.add_node(name)
+        return
+    if base == "nodesdescribe":
+        for line in _read_lines(path):
+            m = NAME_FIELD_RE.match(line)
+            if m:
+                engine.add_node(m.group(1))
+        return
+    for i, line in enumerate(_read_lines(path)):
+        if i > HARVEST_NODE_LIMIT:
+            break
+        s = line.strip()
+        if not s:
             continue
+        if s.upper().startswith("NAME") or s.startswith(("W", "E", "error:",
+                                                         "Error")):
+            continue
+        engine.add_node(s.split()[0])
 
-        if hostname not in hostname_mapping:
-            obfuscated_name = obfuscate_hostname(hostname, hostname_mapping)
-        else:
-            obfuscated_name = hostname_mapping[hostname]
-        text = text.replace(hostname, obfuscated_name)
 
-    for ip_address in ip_addresses:
-        if ip_address not in ip_mapping:
-            obfuscated_ip = obfuscate_ip_address(ip_address, ip_mapping)
-        else:
-            obfuscated_ip = ip_mapping[ip_address]
-        text = text.replace(ip_address, obfuscated_ip)
+def _harvest_hosts_file(engine, path):
+    for line in _read_lines(path):
+        s = line.split("#", 1)[0].strip()
+        if not s:
+            continue
+        for name in s.split()[1:]:
+            engine.add_known_host(name)
 
-    #search for hostname not fqdn
-    if short_hostname not in hostname_mapping:
-        obfuscated_name = obfuscate_host(short_hostname, hostname_mapping)
-    else:
-        obfuscated_name = hostname_mapping[short_hostname]
 
-    text = text.replace(short_hostname, obfuscated_name)
+def _harvest_resolv(engine, path):
+    for line in _read_lines(path):
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].lower() in ("search", "domain"):
+            for name in parts[1:]:
+                engine.add_known_host(name)
 
-    return text
 
-def process_file(input_file, output_file, hostname_mapping_file='hostname_mapping.json', ip_mapping_file='ip_mapping.json'):
-    hostname_mapping = load_mapping(hostname_mapping_file)
-    ip_mapping = load_mapping(ip_mapping_file)
-    short_hostname = socket.gethostname()
+def _harvest_ps(engine, path):
+    for line in _read_lines(path):
+        parts = line.split()
+        if parts and parts[0].upper() not in ("USER", "UID"):
+            engine.add_user(parts[0])
 
+
+def _harvest_logs(engine, path):
+    for line in _read_lines(path):
+        uid = None
+        m = re.search(r"\buid=(\d+)", line)
+        if m:
+            uid = int(m.group(1))
+        if uid is not None and uid < UID_FLOOR:
+            continue
+        for m in AUDIT_ACCT_RE.finditer(line):
+            engine.add_user(m.group(1))
+        for m in JOURNAL_USER_RE.finditer(line):
+            engine.add_user(m.group(1))
+
+
+def _harvest_cert(engine, path):
     try:
-        with open(input_file, 'r') as file:
-            text = file.read()
+        with open(path, "r", errors="replace") as fh:
+            text = fh.read(HARVEST_CERT_LIMIT)
+    except OSError:
+        return
+    for m in CERT_CN_RE.finditer(text):
+        value = m.group(1).strip().strip("\"'")
+        if value.lower().startswith("system:node:"):
+            value = value.split(":", 2)[2]
+        engine.add_known_host(value)
+    for m in CERT_DNS_RE.finditer(text):
+        engine.add_known_host(m.group(1))
 
-        obfuscated_text = obfuscate_text(text, hostname_mapping, ip_mapping)
 
-        with open(output_file, 'w') as file:
-            file.write(obfuscated_text)
-
-        save_mapping(hostname_mapping, hostname_mapping_file)
-        save_mapping(ip_mapping, ip_mapping_file)
-    except UnicodeDecodeError:
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def derive_key(seed):
+    if seed is None:
+        return os.urandom(32)
+    if os.path.isfile(seed):
+        with open(seed, "rb") as fh:
+            raw = fh.read().strip()
+    else:
+        raw = seed.encode()
+    try:
+        raw = binascii.unhexlify(raw)
+    except (binascii.Error, ValueError):
         pass
+    return hashlib.sha256(raw).digest()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Obfuscate a collected log tree.")
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--map")
+    ap.add_argument("--seed")
+    ap.add_argument("--known-host", action="append", default=[])
+    ap.add_argument("--known-token", action="append", default=[])
+    ap.add_argument("--known-user", action="append", default=[])
+    ap.add_argument("--allow-skipped", action="store_true")
+    ap.add_argument("--no-rename", action="store_true")
+    ap.add_argument("--max-file-size", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    root = os.path.abspath(args.root)
+    if not os.path.isdir(root):
+        print("obfuscation: root %s is not a directory" % root, file=sys.stderr)
+        return 3
+
+    map_path = os.path.abspath(args.map) if args.map else \
+        os.path.join(os.path.dirname(root), "obfuscation-map.json")
+    if map_path == root or map_path.startswith(root + os.sep):
+        print("obfuscation: refusing to write the map inside the tree "
+              "being obfuscated (%s)" % map_path, file=sys.stderr)
+        return 3
+
+    engine = None
+    processed = {}
+    if map_path and os.path.isfile(map_path):
+        try:
+            with open(map_path, "r") as fh:
+                data = json.load(fh)
+            engine = Engine(binascii.unhexlify(data["key"]))
+            processed = engine.load_map(data)
+            if args.seed:
+                print("obfuscation: existing map found, ignoring --seed so "
+                      "the re-run stays consistent", file=sys.stderr)
+        except (OSError, ValueError, KeyError) as exc:
+            print("obfuscation: cannot reuse map %s (%s); starting fresh"
+                  % (map_path, exc), file=sys.stderr)
+            engine = None
+            processed = {}
+    if engine is None:
+        engine = Engine(derive_key(args.seed))
+
+    for host in args.known_host:
+        engine.add_known_host(host)
+    for token in args.known_token:
+        engine.add_known_token(token)
+    for user in args.known_user:
+        engine.add_user(user)
+
+    harvest(engine, root)
+    engine.build_rx()
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            if rel in processed:
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if processed[rel] == [st.st_size, st.st_mtime_ns]:
+                    engine.stats["resumed"] += 1
+                    continue
+            engine.process_file(full, rel, processed, args.max_file_size)
+
+    if not args.no_rename:
+        renames = engine.rename_tree(root)
+        processed = engine.translate_paths(processed, renames, root)
+
+    if map_path:
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=os.path.dirname(map_path) or ".", prefix=".map-")
+        try:
+            with os.fdopen(tmp_fd, "w") as fh:
+                json.dump(engine.to_map(processed), fh, indent=1, sort_keys=True)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, map_path)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            print("obfuscation: could not write map: %s" % exc, file=sys.stderr)
+            return 3
+
+    st = engine.stats
+    print("obfuscation: files=%d resumed=%d renamed=%d tokens=%d "
+          "skipped=%d leaks=%d bytes=%d"
+          % (st["files"], st["resumed"], st["renamed"], st["tokens"],
+             len(st["skipped"]), st["leak_count"], st["bytes"]))
+
+    for where, kind, text in st["leaks"]:
+        print("obfuscation: LEAK %s in %s: %s" % (kind, where, text),
+              file=sys.stderr)
+    for rel, reason in st["skipped"]:
+        print("obfuscation: skipped %s (%s)" % (rel, reason), file=sys.stderr)
+    if map_path:
+        print("obfuscation: map written to %s" % map_path, file=sys.stderr)
+
+    if st["leak_count"]:
+        print("obfuscation: verification FAILED (%d residual identifiers)"
+              % st["leak_count"], file=sys.stderr)
+        return 2
+    if st["skipped"] and not args.allow_skipped:
+        print("obfuscation: %d file(s) were not processed; re-run with "
+              "--allow-skipped to accept that" % len(st["skipped"]),
+              file=sys.stderr)
+        return 2
+    return 0
+
 
 if __name__ == "__main__":
-  directory = sys.argv[1]
+    sys.exit(main())
+PYEOF
+  )
+  status=$?
 
-  input_file = []
-  output_file = []
-
-  # iterate over files in directories
-  for root, dirs, files in os.walk(directory):
-    for filename in files:
-      input_file = os.path.join(root, filename)
-      tmp_output_file = 'obf_' + filename
-      output_file = os.path.join(root, tmp_output_file)
-      # if filename in process_list:
-      print("processing file: " + str(filename))
-      process_file(input_file, output_file)
-      if os.path.isfile(output_file):
-        os.remove(input_file)
-        os.rename(output_file, input_file)
-EOF
-
+  # The engine's stdout is a counts-only summary, so it is safe to append to
+  # the log that ends up inside the archive. Its stderr carries identifiers
+  # (leak reports, skipped paths, the map location) and stays on the console.
+  [ -n "$summary" ] && techo "$summary"
+  return "$status"
 }
+
 
 cleanup() {
 
@@ -1797,8 +2995,23 @@ help() {
   -r    Override k8s distribution if not automatically detected (rke|k3s|rke2|kubeadm)
   -p    When supplied runs with the default nice/ionice priorities, otherwise use the lowest priorities
   -f    Force log collection if the minimum space isn't available
-  -o    Obfuscate IP addresses
-  -D    Run script via chroot /host (for use with kubectl debug node)"
+  -o    Obfuscate node names, hostnames, IP addresses, non-system usernames
+        and other identifiers before the archive is created. Verification runs
+        afterwards and no archive is produced if identifiers are still present
+  -D    Run script via chroot /host (for use with kubectl debug node)
+
+  Obfuscation options (require -o, or --obfuscate-dir):
+  --obfuscate-seed <file|hex>  Reuse the same key so separate collections stay
+                               correlatable (e.g. one per node of a cluster,
+                               or a follow-up run compared with an earlier one).
+                               Any stable string works, e.g.
+                               --obfuscate-seed my-cluster-2026, or
+                               --obfuscate-seed /etc/machine-id; a hex key is
+                               also accepted
+  --allow-skipped              Accept files that could not be processed
+                               (binary, symlinks) instead of failing
+  --obfuscate-dir <path>       Obfuscate an existing collection directory and
+                               exit. Does not collect, archive or delete"
 
 }
 
@@ -1810,15 +3023,102 @@ timestamp() {
 
 techo() {
 
-  echo "$(timestamp): $*" | tee -a "${TMPDIR}/collector-output.log"
+  # collector-output.log lives inside the tree and therefore inside the
+  # archive, so this must only ever receive text that is safe to ship.
+  if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]
+    then
+      echo "$(timestamp): $*" | tee -a "${TMPDIR}/collector-output.log"
+    else
+      echo "$(timestamp): $*"
+  fi
 
 }
+
+# Console only. Never use this for anything that ends up in the archive:
+# leak reports, skipped paths, the de-obfuscation map location and cleanup
+# commands all contain identifiers and must stay off the archived log.
+console() {
+
+  echo "$(timestamp): $*" >&2
+
+}
+
+# Report a tree that was kept because we could not produce a safe archive.
+report_retained() {
+
+  local quoted
+  quoted=$(printf '%q' "$TMPDIR_BASE")
+  console ""
+  console "[!] $1"
+  console "[!] The collected data was NOT removed: ${TMPDIR_BASE}"
+  console "[!] To remove it:  rm -rf -- ${quoted}"
+
+}
+
+# Report a tree that is not fully obfuscated. This is the one case where
+# un-obfuscated data is deliberately left on disk, so it has to be loud and
+# has to hand the operator a ready made cleanup command.
+report_unobfuscated() {
+
+  local quoted
+  quoted=$(printf '%q' "$TMPDIR_BASE")
+  console ""
+  console "[!] OBFUSCATION DID NOT COMPLETE: $1"
+  console "[!] The data at ${TMPDIR_BASE} is NOT fully obfuscated. Do not upload it."
+  console "[!] To remove it:  rm -rf -- ${quoted}"
+  console "[!] Secure variant:  find ${quoted} -type f -exec shred -u {} + ; rm -rf -- ${quoted}"
+
+}
+
+stop_background() {
+
+  local pids
+  pids=$(jobs -p 2>/dev/null)
+  if [ -n "$pids" ]
+    then
+      kill $pids 2>/dev/null
+      wait 2>/dev/null
+  fi
+
+}
+
+# Obfuscation state. Kept here so the exit trap can tell a clean finish from
+# an interrupted or failed run.
+FLOW_COMPLETE=false
+ARCHIVE_DONE=false
+OBFUSCATION_DONE=false
+IN_TRAP=false
+TRAP_REASON=""
+OBFUSCATE_SEED=""
+OBFUSCATE_ALLOW_SKIPPED=false
+OBFUSCATE_NO_RENAME=false
+OBFUSCATE_DIR=""
+OBFUSCATE_HOSTS=()
+OBFUSCATE_USERS=()
+
+# Long options are consumed here and removed from the argument list so the
+# existing getopts loop keeps working unchanged.
+ORIG_ARGS=("$@")
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --obfuscate-dir) OBFUSCATE_DIR="$2"; shift 2 ;;
+    --obfuscate-dir=*) OBFUSCATE_DIR="${1#*=}"; shift ;;
+    --obfuscate-seed) OBFUSCATE_SEED="$2"; shift 2 ;;
+    --obfuscate-seed=*) OBFUSCATE_SEED="${1#*=}"; shift ;;
+    --allow-skipped) OBFUSCATE_ALLOW_SKIPPED=true; shift ;;
+    --allow-unverified) OBFUSCATE_ALLOW_SKIPPED=true; shift ;;
+    --no-rename) OBFUSCATE_NO_RENAME=true; shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
 
 # Check if we're running as root.
 if [[ $EUID -ne 0 ]] && [[ "$DEV" == "" ]]
   then
     help
-    techo "This script must be run as root"
+    console "This script must be run as root"
     exit 1
 fi
 
@@ -1885,14 +3185,74 @@ while getopts "c:d:s:e:S:E:r:fpohDCN" opt; do
   esac
 done
 
+# Identifiers the obfuscator must always treat as real, taken from the node
+# itself. The engine also harvests these from the collected tree; passing them
+# explicitly covers --obfuscate-dir on a tree with no hostname files.
+#
+# In standalone mode the tree may have been collected on another node. Only
+# inject this host's identity when the tree is ours (or has no hostname file),
+# otherwise the workstation's users and hostname would be treated as the
+# collection's.
+_identity_local=true
+if [ -n "$OBFUSCATE_DIR" ]; then
+  _tree_host=""
+  if [ -f "${OBFUSCATE_DIR}/systeminfo/hostname" ]; then
+    _tree_host=$(head -n 1 "${OBFUSCATE_DIR}/systeminfo/hostname" 2>/dev/null | tr -d '[:space:]')
+  fi
+  if [ -n "$_tree_host" ] && [ "$_tree_host" != "$(hostname 2>/dev/null)" ]; then
+    _identity_local=false
+  fi
+fi
+if { [ "$OBFUSCATE" = "true" ] || [ -n "$OBFUSCATE_DIR" ]; } && [ "$_identity_local" = "true" ]; then
+  OBFUSCATE_HOSTS+=("$(hostname 2>/dev/null)")
+  _fqdn=$(hostname -f 2>/dev/null) && [ -n "$_fqdn" ] && OBFUSCATE_HOSTS+=("$_fqdn")
+  _dom=$(hostname -d 2>/dev/null) && [ -n "$_dom" ] && OBFUSCATE_HOSTS+=("$_dom")
+  unset _fqdn _dom
+  # Local accounts. Only non-system accounts (UID >= 1000) are identifying;
+  # usernames appear throughout ps, top, lsof, sshd and sudo output.
+  # Read /etc/passwd directly rather than getent: on an AD/SSSD-joined host
+  # getent can enumerate the whole directory, which is slow and would make the
+  # replacement list enormous.
+  if [ -r /etc/passwd ]; then
+    while IFS=: read -r _uname _ _uid _; do
+      case "$_uid" in ''|*[!0-9]*) continue ;; esac
+      _uid=$((10#$_uid))
+      [ "$_uid" -ge 1000 ] || continue
+      case "$_uname" in ''|nobody|nfsnobody) continue ;; esac
+      OBFUSCATE_USERS+=("$_uname")
+    done < /etc/passwd
+  fi
+fi
+unset _identity_local _tree_host _uname _uid
+
+# Standalone mode: obfuscate a directory left behind by an earlier run.
+# Deliberately neither archives nor deletes anything.
+if [ -n "$OBFUSCATE_DIR" ]; then
+  if [ ! -d "$OBFUSCATE_DIR" ]; then
+    console "not a directory: ${OBFUSCATE_DIR}"
+    exit 1
+  fi
+  TMPDIR_BASE="$OBFUSCATE_DIR"
+  OBFUSCATE=true
+  console "Obfuscating existing collection at ${TMPDIR_BASE} (no archive will be created)"
+  if obfuscate; then
+    console "Obfuscation complete and verified"
+    exit 0
+  fi
+  report_unobfuscated "obfuscation did not complete"
+  exit 1
+fi
+
 if [ "$DEBUG_POD" = "true" ]; then
   if [ ! -d "/host" ]; then
     techo "Error: /host directory not found. This flag is intended for use with 'kubectl debug node'."
     exit 1
   fi
   cp -u "$0" "/host/tmp/$(basename "$0")"
+  # Rebuild from the original arguments: the long options were already
+  # consumed above and have to survive the re-exec.
   ARGS=()
-  for arg in "$@"; do
+  for arg in "${ORIG_ARGS[@]}"; do
     if [ "$arg" != "-D" ]; then
       ARGS+=("$arg")
     fi
@@ -1938,6 +3298,48 @@ if [ -n "$DISK_FULL" ]
     fi
 fi
 
+# --- exit handling ----------------------------------------------------------
+# Anything that leaves this script without a completed flow (a failing
+# collection step, Ctrl-C, SIGTERM) still has to be obfuscated and archived,
+# otherwise un-obfuscated data is left on the node or shipped.
+rescue() {
+
+  local status=$?
+  [ "$IN_TRAP" = "true" ] && return 0
+  IN_TRAP=true
+  [ "$FLOW_COMPLETE" = "true" ] && return 0
+  [ "$ARCHIVE_DONE" = "true" ] && return 0
+  [ -n "${TMPDIR_BASE:-}" ] || return 0
+  [ -d "$TMPDIR_BASE" ] || return 0
+
+  console "[!] ${TRAP_REASON:-collection did not complete (exit ${status})}"
+  console "[!] Obfuscating and archiving what was collected before exiting"
+
+  if [ "$OBFUSCATE" = "true" ] && [ "$OBFUSCATION_DONE" != "true" ]; then
+    if obfuscate; then
+      OBFUSCATION_DONE=true
+    else
+      report_unobfuscated "obfuscation did not complete on the partial collection"
+      return 0
+    fi
+  fi
+
+  if archive; then
+    ARCHIVE_DONE=true
+    console "[!] Partial collection archived; removing the temporary directory"
+    cleanup
+  else
+    report_retained "the archive of the partial collection could not be created"
+  fi
+  return 0
+
+}
+
+trap rescue EXIT
+trap 'TRAP_REASON="interrupted by SIGINT"; stop_background; exit 130' INT
+trap 'TRAP_REASON="interrupted by SIGTERM"; stop_background; exit 143' TERM
+trap 'TRAP_REASON="interrupted by SIGHUP"; stop_background; exit 129' HUP
+
 sherlock
 
 case "$DISTRO" in
@@ -1962,12 +3364,28 @@ fi
 
 summary
 
-if [ "$OBFUSCATE" ]; then
-    obfuscate
+if [ "$OBFUSCATE" = "true" ]; then
+  if obfuscate; then
+    OBFUSCATION_DONE=true
+    console "[!] The de-obfuscation map was written next to the archive. Do not upload it."
+  else
+    # Never archive data we could not obfuscate.
+    report_unobfuscated "obfuscation did not complete"
+    FLOW_COMPLETE=true
+    exit 1
+  fi
 fi
 
-archive
-cleanup
+if archive; then
+  ARCHIVE_DONE=true
+  cleanup
+else
+  report_retained "the archive could not be created"
+  FLOW_COMPLETE=true
+  exit 1
+fi
+
+FLOW_COMPLETE=true
 echo "$(timestamp): Finished"
 if [ "$DISTRO" = "pod" ]; then
   if [ -f "/var/run/secrets/kubernetes.io/serviceaccount/namespace" ]; then
@@ -1977,13 +3395,13 @@ if [ "$DISTRO" = "pod" ]; then
   echo "
     To copy the collection from the pod:
 
-      kubectl cp ${NS_FLAG} $(hostname):${DIR_NAME}/${LOGNAME}.tar.gz ${LOGNAME}.tar.gz"
+      kubectl cp ${NS_FLAG} $(hostname):${DIR_NAME}/${ARCHIVE_BASE}.tar.gz ${ARCHIVE_BASE}.tar.gz"
 fi
 if [ "$CHROOTED_DEBUG_POD" = "true" ]; then
   echo "
     To copy the collection from the debug pod:
 
-      kubectl cp \$POD_NAME:/host${DIR_NAME}/${LOGNAME}.tar.gz ${LOGNAME}.tar.gz"
+      kubectl cp \$POD_NAME:/host${DIR_NAME}/${ARCHIVE_BASE}.tar.gz ${ARCHIVE_BASE}.tar.gz"
   # Sleep for 1 day to allow log collection from the pod
   sleep 86400
 fi
