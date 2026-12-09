@@ -106,6 +106,10 @@ sherlock() {
           rke2-setup
           techo "Using RKE2 binary... ${RKE2_BIN}"
           techo "Using RKE2 data-dir... ${RKE2_DATA_DIR}"
+        elif [ "${DISTRO_FLAG}" = "k3s" ]
+          then
+            k3s-setup
+            techo "Using k3s data-dir... ${K3S_DATA_DIR}"
       fi
     else
       echo -n "$(timestamp): Detecting k8s distribution... " | tee -a "${TMPDIR}/collector-output.log"
@@ -123,10 +127,12 @@ sherlock() {
           techo "Using RKE2 data-dir... ${RKE2_DATA_DIR}"
       elif command -v k3s >/dev/null 2>&1
         then
+          k3s-setup
           if k3s >/dev/null 2>&1
             then
               DISTRO=k3s
               echo "k3s" | tee -a "${TMPDIR}/collector-output.log"
+              techo "Using k3s data-dir... ${K3S_DATA_DIR}"
             else
               FOUND+="k3s "
           fi
@@ -182,14 +188,29 @@ sherlock() {
 
 }
 
-# Extract a top-level scalar from an RKE2 config file. RKE2 reads flat YAML,
-# and Rancher writes drop-ins as pretty-printed JSON (a YAML subset), so one
-# line-oriented parser covers both. Only simple `key: value` / `"key": "value",`
-# lines are understood; flow maps, anchors and block scalars are out of scope.
+# Extract a top-level scalar from an RKE2 or K3s config file. Both read flat
+# YAML, and Rancher writes drop-ins as pretty-printed JSON (a YAML subset), so
+# one line-oriented parser covers both. Only simple `key: value` /
+# `"key": "value",` lines are understood; flow maps, anchors and block scalars
+# are out of scope.
 config_value() {
   local key="${1}" file="${2}"
   [ -f "${file}" ] || return 0
   sed -nE "s/^[[:space:]]*[\"']?${key}[\"']?[[:space:]]*:[[:space:]]*[\"']?([^\"',[:space:]]+).*/\\1/p" "${file}" | tail -1
+}
+
+# Resolve a distro's data-dir from its config file and drop-ins. Drop-ins apply
+# in lexical order and the last value wins, matching how RKE2 and K3s load them.
+config_data_dir() {
+  local distro="${1}" base custom dir file
+  base="${2:-/etc/rancher/${distro}}"
+  custom=$(config_value data-dir "${base}/config.yaml")
+  for file in "${base}/config.yaml.d/"*.yaml; do
+    [ -f "${file}" ] || continue
+    dir=$(config_value data-dir "${file}")
+    [ -n "${dir}" ] && custom="${dir}"
+  done
+  printf '%s' "${custom}"
 }
 
 rke2-setup() {
@@ -201,7 +222,7 @@ rke2-setup() {
       techo "rke2 commands run, but the binary can't be found"
   fi
 
-  if [ -n "${FLAG_DATA_DIR}" ]
+  if [ -n "${FLAG_DATA_DIR:-}" ]
     then
       if [ -d "${FLAG_DATA_DIR}" ]
         then
@@ -211,17 +232,10 @@ rke2-setup() {
       fi
   fi
 
-  if [ -z "${RKE2_DATA_DIR}" ]
+  if [ -z "${RKE2_DATA_DIR:-}" ]
     then
-      local LC_ALL=C f DD
-      CUSTOM_DATA_DIR=$(config_value data-dir /etc/rancher/rke2/config.yaml)
-      # Rancher writes config.yaml.d/50-rancher.yaml as JSON ("data-dir": "...");
-      # drop-ins apply in lexical order and the last value wins.
-      for f in /etc/rancher/rke2/config.yaml.d/*.yaml; do
-        [ -f "${f}" ] || continue
-        DD=$(config_value data-dir "${f}")
-        [ -n "${DD}" ] && CUSTOM_DATA_DIR="${DD}"
-      done
+      local LC_ALL=C CUSTOM_DATA_DIR
+      CUSTOM_DATA_DIR=$(config_data_dir rke2)
       if [[ -n "${CUSTOM_DATA_DIR}" ]]
         then
           RKE2_DATA_DIR="${CUSTOM_DATA_DIR}"
@@ -231,6 +245,32 @@ rke2-setup() {
   fi
 
   export CRI_CONFIG_FILE="${RKE2_DATA_DIR}/agent/etc/crictl.yaml"
+
+}
+
+k3s-setup() {
+
+  if [ -n "${FLAG_DATA_DIR:-}" ]
+    then
+      if [ -d "${FLAG_DATA_DIR}" ]
+        then
+          K3S_DATA_DIR="${FLAG_DATA_DIR}"
+        else
+          techo "A custom data-dir was provided, but the directory doesn't exist"
+      fi
+  fi
+
+  if [ -z "${K3S_DATA_DIR:-}" ]
+    then
+      local LC_ALL=C CUSTOM_DATA_DIR
+      CUSTOM_DATA_DIR=$(config_data_dir k3s)
+      if [[ -n "${CUSTOM_DATA_DIR}" ]]
+        then
+          K3S_DATA_DIR="${CUSTOM_DATA_DIR}"
+        else
+          K3S_DATA_DIR="/var/lib/rancher/k3s"
+      fi
+  fi
 
 }
 
@@ -479,7 +519,7 @@ provisioning-crds() {
       KUBECONFIG=/etc/kubernetes/ssl/kubecfg-kube-controller-manager.yaml
       ctlcmd="docker exec kubelet kubectl --kubeconfig=$KUBECONFIG"
       CONTROL_PLANE=1
-  elif [[ "${DISTRO}" = "k3s" && -d /var/lib/rancher/${DISTRO}/server ]]
+  elif [[ "${DISTRO}" = "k3s" && -d "${K3S_DATA_DIR}/server" ]]
     then
       KUBECONFIG=/etc/rancher/${DISTRO}/k3s.yaml
       ctlcmd="k3s kubectl --kubeconfig=$KUBECONFIG"
@@ -597,11 +637,11 @@ rke2-logs() {
     then
       cp -p /usr/local/lib/systemd/system/"${DISTRO}"*.service "${TMPDIR}/${DISTRO}/"
   fi
-  if [ -f "/var/lib/rancher/${DISTRO}/agent/containerd/containerd.log" ]
+  if [ -f "${RKE2_DATA_DIR}/agent/containerd/containerd.log" ]
     then
       sed -E -e 's#("pod-impersonation\.cattle\.io/token":")[^"]+(")#\1[REDACTED]\2#g' \
              -e 's#(pod-impersonation\.cattle\.io/token:)([^ ]+)([ ]|$)#\1[REDACTED]\3#g' \
-             /var/lib/rancher/"${DISTRO}"/agent/containerd/containerd.log > "${TMPDIR}/${DISTRO}/containerd.log"
+             "${RKE2_DATA_DIR}/agent/containerd/containerd.log" > "${TMPDIR}/${DISTRO}/containerd.log"
   fi
   if [ -f "$TMPDIR"/"${DISTRO}"/crictl/info ]
     then
@@ -727,10 +767,10 @@ rke-k8s-cluster() {
 k3s-k8s-check() {
 
   # Detect the node role, and check the kube-apiserver when cluster info is collected
-  if [ -d "/var/lib/rancher/${DISTRO}/agent" ]; then
+  if [ -d "${K3S_DATA_DIR}/agent" ]; then
     K3S_AGENT=true
   fi
-  if [ -d "/var/lib/rancher/${DISTRO}/server" ]; then
+  if [ -d "${K3S_DATA_DIR}/server" ]; then
     K3S_SERVER=true
   fi
 
@@ -739,7 +779,7 @@ k3s-k8s-check() {
   fi
 
   if [ "${K3S_AGENT}" ]; then
-    KUBECONFIG="/var/lib/rancher/${DISTRO}/agent/kubelet.kubeconfig"
+    KUBECONFIG="${K3S_DATA_DIR}/agent/kubelet.kubeconfig"
     if ! k3s kubectl --kubeconfig="$KUBECONFIG" get --raw='/healthz' --request-timeout=5s > /dev/null 2>&1; then
       API_SERVER_OFFLINE=true
       techo "[!] Kube-apiserver is offline, collecting local pod logs only"
@@ -777,7 +817,7 @@ k3s-k8s-cluster() {
   if [ "${K3S_AGENT}" ]; then
     techo "Collecting k3s cluster logs"
     mkdir -p "${TMPDIR}/${DISTRO}/kubectl/poddescribe"
-    KUBECONFIG=/var/lib/rancher/${DISTRO}/agent/k3scontroller.kubeconfig
+    KUBECONFIG="${K3S_DATA_DIR}/agent/k3scontroller.kubeconfig"
     k3s kubectl --kubeconfig="$KUBECONFIG" get nodes -o wide > "${TMPDIR}/${DISTRO}/kubectl/nodes" 2>&1
     k3s kubectl --kubeconfig="$KUBECONFIG" describe nodes > "${TMPDIR}/${DISTRO}/kubectl/nodesdescribe" 2>&1
     k3s kubectl --kubeconfig="$KUBECONFIG" get nodes -o json > "${TMPDIR}/${DISTRO}/kubectl/nodes.json" 2>&1
@@ -789,7 +829,7 @@ k3s-k8s-cluster() {
     for SYSTEM_NAMESPACE in "${SYSTEM_NAMESPACES[@]}"; do
       k3s kubectl --kubeconfig="$KUBECONFIG" describe pod -n "$SYSTEM_NAMESPACE" > "${TMPDIR}/${DISTRO}/kubectl/poddescribe/$SYSTEM_NAMESPACE" 2>&1
     done
-    KUBECONFIG=/var/lib/rancher/${DISTRO}/agent/kubeproxy.kubeconfig
+    KUBECONFIG="${K3S_DATA_DIR}/agent/kubeproxy.kubeconfig"
     k3s kubectl --kubeconfig="$KUBECONFIG" get svc -o wide --all-namespaces > "${TMPDIR}/${DISTRO}/kubectl/services" 2>&1
   fi
 
@@ -1275,23 +1315,23 @@ rke-certs() {
 
 k3s-certs() {
 
-  if [ -d /var/lib/rancher/k3s ]
+  if [ -d "${K3S_DATA_DIR}" ]
     then
       techo "Collecting k3s directory state"
       mkdir -p "${TMPDIR}/${DISTRO}/directories"
-      ls -lah "/var/lib/rancher/${DISTRO}/agent" > "${TMPDIR}/${DISTRO}/directories/k3sagent" 2>&1
-      ls -lahR "/var/lib/rancher/${DISTRO}/server/manifests" > "${TMPDIR}/${DISTRO}/directories/k3sservermanifests" 2>&1
-      ls -lahR "/var/lib/rancher/${DISTRO}/server/tls" > "${TMPDIR}/${DISTRO}/directories/k3sservertls" 2>&1
+      ls -lah "${K3S_DATA_DIR}/agent" > "${TMPDIR}/${DISTRO}/directories/k3sagent" 2>&1
+      ls -lahR "${K3S_DATA_DIR}/server/manifests" > "${TMPDIR}/${DISTRO}/directories/k3sservermanifests" 2>&1
+      ls -lahR "${K3S_DATA_DIR}/server/tls" > "${TMPDIR}/${DISTRO}/directories/k3sservertls" 2>&1
       techo "Collecting k3s certificates"
       mkdir -p "${TMPDIR}/${DISTRO}/certs/"{agent,server}
-      AGENT_CERTS=$(find "/var/lib/rancher/${DISTRO}/agent" -maxdepth 1 -type f -name "*.crt" ! -name "*-ca.crt")
+      AGENT_CERTS=$(find "${K3S_DATA_DIR}/agent" -maxdepth 1 -type f -name "*.crt" ! -name "*-ca.crt")
       for CERT in $AGENT_CERTS
         do
           openssl x509 -in "$CERT" -text -noout > "${TMPDIR}/${DISTRO}/certs/agent/$(basename "$CERT")" 2>&1
       done
-      if [ -d "/var/lib/rancher/${DISTRO}/server/tls" ]; then
+      if [ -d "${K3S_DATA_DIR}/server/tls" ]; then
         techo "Collecting k3s server certificates"
-        SERVER_CERTS=$(find "/var/lib/rancher/${DISTRO}/server/tls" -maxdepth 1 -type f -name "*.crt" ! -name "*-ca.crt")
+        SERVER_CERTS=$(find "${K3S_DATA_DIR}/server/tls" -maxdepth 1 -type f -name "*.crt" ! -name "*-ca.crt")
         for CERT in $SERVER_CERTS
           do
             openssl x509 -in "$CERT" -text -noout > "${TMPDIR}/${DISTRO}/certs/server/$(basename "$CERT")" 2>&1
@@ -1412,7 +1452,7 @@ rke2-etcd() {
         "${RKE2_DATA_DIR}"/bin/crictl exec "$RKE2_ETCD" etcdctl --cert "$ETCD_CERT" --key "$ETCD_KEY" --cacert "$ETCD_CACERT" --endpoints="$ETCDCTL_ENDPOINTS" alarm list > "${TMPDIR}/etcd/alarmlist" 2>&1
 
         techo "Collecting rke2 etcd metrics"
-        ETCD_ENDPOINTS=$(grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}:2381\b' /var/lib/rancher/rke2/server/db/etcd/config | uniq)
+        ETCD_ENDPOINTS=$(grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}:2381\b' "${RKE2_DATA_DIR}/server/db/etcd/config" | uniq)
         for ENDPOINT in ${ETCD_ENDPOINTS}
           do
             curl -s --connect-timeout 5 "http://$ENDPOINT/metrics" > "${TMPDIR}/etcd/etcd-metrics-${ENDPOINT}.txt"
@@ -1437,7 +1477,7 @@ k3s-etcd() {
   if (echo > /dev/tcp/127.0.0.1/2379) >/dev/null 2>&1; then
     techo "Collecting k3s etcd info"
     mkdir -p "${TMPDIR}/etcd"
-    K3S_DIR=/var/lib/rancher/k3s
+    K3S_DIR="${K3S_DATA_DIR}"
     ETCD_CERT="${K3S_DIR}/server/tls/etcd/server-client.crt"
     ETCD_KEY="${K3S_DIR}/server/tls/etcd/server-client.key"
     ETCD_CACERT="${K3S_DIR}/server/tls/etcd/server-ca.crt"
@@ -1788,7 +1828,7 @@ help() {
         Run once on a single server/control plane node
   -N    Collect node information only (OS, container runtime, local logs, certificates, etcd).
         Run on every node. When neither -C nor -N is supplied, both are collected
-  -c    Custom data-dir for RKE2 (ex: -c /opt/rke2)
+  -c    Custom data-dir for RKE2 or K3s (ex: -c /opt/rke2)
   -d    Output directory for temporary storage and .tar.gz archive (ex: -d /var/tmp)
   -s    Start day of journald and docker log collection. Specify the number of days before the current time (ex: -s 7)
   -e    End day of journald and docker log collection. Specify the number of days before the current time (ex: -e 5)

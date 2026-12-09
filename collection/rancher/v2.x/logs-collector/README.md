@@ -125,7 +125,7 @@ Rancher 2.x logs-collector
         Run once on a single server/control plane node
   -N    Collect node information only (OS, container runtime, local logs, certificates, etcd).
         Run on every node. When neither -C nor -N is supplied, both are collected
-  -c    Custom data-dir for RKE2 (ex: -c /opt/rke2)
+  -c    Custom data-dir for RKE2 or K3s (ex: -c /opt/rke2)
   -d    Output directory for temporary storage and .tar.gz archive (ex: -d /var/tmp)
   -s    Start day of journald and docker log collection, # of days relative to the current day (ex: -s 7)
   -e    End day of journald and docker log collection, # of days relative to the current day (ex: -e 5)
