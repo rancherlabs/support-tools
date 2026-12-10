@@ -1581,12 +1581,43 @@ collect-cluster() {
 
 timeout_cmd() {
 
-  WPID=$!
-  sleep "$TIMEOUT" && if kill -0 "$WPID" > /dev/null 2>&1
+  # Watch the most recently started background job and kill it if it runs
+  # longer than $TIMEOUT seconds. $1 is a label used in timeout messages.
+  local WPID=$!
+  local label="${1:-command}"
+  local WATCHDOG rc
+  if [ -z "$WPID" ]
     then
-      techo "$1 command timed out, killing process to prevent hanging."; kill "$WPID" &> /dev/null;
-  fi; wait "$WPID"
+      techo "timeout_cmd: no background command to watch"
+      return 1
+  fi
 
+  # Run the watchdog in the background so this function returns as soon as the
+  # command exits, instead of always waiting for the full timeout.
+  (
+    elapsed=0
+    while [ "$elapsed" -lt "$TIMEOUT" ]
+      do
+        sleep 1
+        kill -0 "$WPID" > /dev/null 2>&1 || exit 0
+        elapsed=$((elapsed + 1))
+    done
+    techo "$label command timed out, killing process to prevent hanging."
+    kill "$WPID" > /dev/null 2>&1
+    # If the command ignores SIGTERM, force it to exit
+    sleep 5
+    kill -0 "$WPID" > /dev/null 2>&1 && kill -9 "$WPID" > /dev/null 2>&1
+  ) &
+  WATCHDOG=$!
+
+  wait "$WPID"
+  rc=$?
+
+  # Stop the watchdog so it cannot act after the command has been reaped
+  kill "$WATCHDOG" > /dev/null 2>&1
+  wait "$WATCHDOG" > /dev/null 2>&1
+
+  return "$rc"
 }
 
 archive() {
