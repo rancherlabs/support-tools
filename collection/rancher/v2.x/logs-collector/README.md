@@ -134,7 +134,17 @@ Rancher 2.x logs-collector
   -r    Override k8s distribution if not automatically detected (rke|k3s|rke2|kubeadm)
   -p    When supplied runs with the default nice/ionice priorities, otherwise use the lowest priorities
   -f    Force log collection if the minimum space isn't available
-  -o    Obfuscate IP addresses and hostnames
+  -o    Obfuscate node names, hostnames, IP addresses, non-system usernames
+        and other identifiers before the archive is created. Verification runs
+        afterwards, and no archive is produced if identifiers are still present
+  --obfuscate-seed <file|hex>  Reuse the same key so separate collections stay
+                               correlatable (one per node, or a follow-up run).
+                               E.g. --obfuscate-seed my-cluster-2026, or
+                               --obfuscate-seed /etc/machine-id (any stable
+                               string, a hex key, or a file path)
+  --allow-skipped              Accept files that could not be processed
+  --obfuscate-dir <path>       Obfuscate an existing collection directory and
+                               exit (no collection, archive or deletion)
 ```
 
 ### Collecting from multiple nodes
@@ -168,6 +178,38 @@ Collection includes the following areas, the logs collector is designed to gathe
 
 The scope of collection is intentionally limited to avoid sensitive data, use minimal resources and disk space, and focus on the core areas needed for troubleshooting.
 
-IP addresses and hostnames are collected and can assist with troubleshooting, however these can be obfuscated when adding the `-o` flag for the log collection script.
+IP addresses, node names, hostnames and usernames are collected and can assist with troubleshooting, however these can be obfuscated when adding the `-o` flag for the log collection script.
+
+### Obfuscation
+
+With `-o`, identifying data is replaced before the archive is created:
+
+- IP addresses, MAC addresses, node names and hostnames, non-system usernames
+  and valid email addresses.
+- Subnet structure is preserved (ports and CIDR lengths are kept), and hosts
+  under the same domain still share a domain afterwards.
+- Programmatic values - UUIDs, hex object IDs, certificate serials, CRD and
+  API group names, version strings - are left unchanged.
+- Hostname obfuscation is best effort: a host the collector never saw is left
+  as-is.
+
+The mapping is keyed and deterministic. Pass `--obfuscate-seed` when separate
+collections must stay correlatable - for example one collection per node of the
+same cluster, or a follow-up collection compared against an earlier one.
+
+The tree is verified afterwards: **no archive is created if identifiers are
+still present**, and files that could not be processed fail verification unless
+`--allow-skipped` is given.
+
+The de-obfuscation map is written next to the archive with mode `0600` and is
+never included in it. **Do not upload it** - it reverses the obfuscation and
+also lets an interrupted run resume.
+
+If collection fails or is interrupted, obfuscation still runs on what was
+collected and the partial result is archived. The temporary directory is
+removed only after a verified archive exists.
+
+See [collection-details.md](./collection-details.md#obfuscation) for the full
+set of rules.
 
 Note, if additional verbosity, debug, or audit logging is enabled for the related Kubernetes and OS components, these logs can be included and may contain sensitive output. 
