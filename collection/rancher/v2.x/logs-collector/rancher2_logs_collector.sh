@@ -1622,13 +1622,36 @@ timeout_cmd() {
 
 archive() {
 
-  DIR_NAME=$(dirname "$TMPDIR_BASE")
-  if tar -czf "${DIR_NAME}/${LOGNAME}.tar.gz" -C "$TMPDIR_BASE" .
+  local archive_path staging_dir staged_archive
+  DIR_NAME=$(dirname -- "$TMPDIR_BASE")
+  archive_path="${DIR_NAME}/${LOGNAME}.tar.gz"
+
+  if ! staging_dir=$(mktemp -d -- "${archive_path}.partial.XXXXXXXX")
     then
-      techo "Created ${DIR_NAME}/${LOGNAME}.tar.gz"
-    else
-      techo "Creating the tar archive did not complete successfully"
+      ARCHIVE_ERROR="could not create a staging directory in ${DIR_NAME}"
+      return 1
   fi
+  staged_archive="${staging_dir}/${LOGNAME}.tar.gz"
+
+  if ! tar -czf "$staged_archive" -C "$TMPDIR_BASE" .
+    then
+      rm -f -- "$staged_archive"
+      rmdir -- "$staging_dir"
+      ARCHIVE_ERROR="the collected files could not be packaged"
+      return 1
+  fi
+
+  # The archive is complete at this point, so it must not be discarded: if it
+  # cannot be published, leave it in the staging directory and report where it is.
+  if ! mv -T -- "$staged_archive" "$archive_path"
+    then
+      ARCHIVE_ERROR="the archive was created but could not be moved to ${archive_path}, it is available at ${staged_archive}"
+      return 1
+  fi
+
+  rmdir -- "$staging_dir"
+  techo "Created ${archive_path}"
+  return 0
 
 }
 
@@ -2037,14 +2060,38 @@ if [ "$OBFUSCATE" ]; then
     obfuscate
 fi
 
-archive
+if [ "$DISTRO" = "pod" ] && [ -f "/var/run/secrets/kubernetes.io/serviceaccount/namespace" ]; then
+  NS=$(cat "/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+  NS_FLAG="-n $NS"
+fi
+
+if ! archive; then
+  techo "Could not create the archive: ${ARCHIVE_ERROR}" >&2
+  techo "Collected files were preserved in ${TMPDIR_BASE} and have not been removed." >&2
+  if [ "$DISTRO" = "pod" ]; then
+    echo "
+    To copy the collected files from the pod:
+
+      kubectl cp ${NS_FLAG} $(hostname):${TMPDIR_BASE} ./collected-logs"
+  fi
+  if [ "$CHROOTED_DEBUG_POD" = "true" ]; then
+    echo "
+    To copy the collected files from the debug pod:
+
+      kubectl cp \$POD_NAME:/host${TMPDIR_BASE} ./collected-logs
+
+    The collected files also remain on the node at ${TMPDIR_BASE}. Delete the
+    debug pod once they have been copied."
+    # Keep the pod running so the preserved files remain reachable
+    sleep 86400
+  else
+    techo "Remove ${TMPDIR_BASE} once the collection has been recovered." >&2
+  fi
+  exit 1
+fi
 cleanup
 echo "$(timestamp): Finished"
 if [ "$DISTRO" = "pod" ]; then
-  if [ -f "/var/run/secrets/kubernetes.io/serviceaccount/namespace" ]; then
-    NS=$(cat "/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-    NS_FLAG="-n $NS"
-  fi
   echo "
     To copy the collection from the pod:
 
